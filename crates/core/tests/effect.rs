@@ -627,3 +627,92 @@ fn expanded_blur_reaches_each_pixel_across_a_large_radius() {
         assert_eq!(plan.pixel(x, 0, read)[0], 0.0);
     }
 }
+
+#[test]
+fn compounded_transforms_preserve_edge_sampling_beyond_i32() {
+    let mut settings = still();
+    settings.rotation.value.degrees = 180.0;
+    settings.rotation.value.center[0] = 3.0;
+    settings.scale.value.shrink = 0.99;
+    settings.scale.value.center[0] = -2.0;
+    settings.rgb.value.scale[0] = 0.01;
+    let source = Rect {
+        right: 30_000,
+        bottom: 1080,
+        ..BOUNDS
+    };
+    let read = |x, _| [x as f32, 0.0, 0.0, 1.0];
+    // 赤の参照列 2,392,510,208 を 60,000 px の鏡面周期に戻す。
+    let folded = settings.prepare(0.0, source, FULL);
+    assert_eq!(folded.pixel(0, 540, read)[0], 10_208.0);
+    assert_ne!(
+        folded.pixel(128, 540, read)[0],
+        folded.pixel(0, 540, read)[0]
+    );
+
+    settings.edge = Edge::Repeat;
+    assert_eq!(
+        settings.prepare(0.0, source, FULL).pixel(0, 540, read)[0],
+        10_208.0
+    );
+    settings.edge = Edge::Clamp;
+    assert_eq!(
+        settings.prepare(0.0, source, FULL).pixel(0, 540, read)[0],
+        29_999.0
+    );
+    settings.edge = Edge::Transparent;
+    assert_eq!(
+        settings.prepare(0.0, source, FULL).pixel(0, 540, read)[0],
+        0.0
+    );
+}
+
+#[test]
+fn wide_blur_intermediate_keeps_a_far_away_periodic_sample() {
+    let mut settings = still();
+    settings.rotation.value.degrees = 180.0;
+    settings.rotation.value.center[0] = 3.0;
+    settings.scale.value.shrink = 0.99;
+    settings.scale.value.center[0] = -2.0;
+    settings.rgb.value.scale = [0.01; 3];
+    settings.blur.value.radius = 8.0;
+    let source = Rect {
+        right: 30_000,
+        bottom: 1080,
+        ..BOUNDS
+    };
+    let output = Rect {
+        left: 0,
+        top: 540,
+        right: 1,
+        bottom: 541,
+    };
+    let solid = [0.5, 1.0, 0.25, 1.0];
+    let read = |_, _| solid;
+    let plan = settings.prepare(0.0, source, FULL);
+    let (rect, pixels) = blur_intermediate(plan, output, &read).expect("ぼかしの中間面");
+    assert!(rect.width() > 0 && rect.width() < source.width());
+    close(
+        plan.pixel_with_blur(0, 540, read, Some((rect, &pixels))),
+        solid,
+    );
+}
+
+#[test]
+fn distant_seam_blur_preserves_the_pixel_distance_to_the_boundary() {
+    let source = Rect {
+        right: 30_000,
+        bottom: 1,
+        ..BOUNDS
+    };
+    let mut settings = still();
+    settings.edge = Edge::Repeat;
+    settings.seam_blur = 512.0;
+    settings.seam_width = 416.0;
+    let mut plan = settings.prepare(0.0, source, FULL);
+    plan.slide[0] = -2_400_030_208.0;
+    plan.seam_blur[1] = 0.0;
+    // 周期で戻すと x=208。継ぎ目から幅の半分にあるため、左右512 pxの平均が25%混ざる。
+    let read = |x, _| [x as f32, 0.0, 0.0, 1.0];
+    assert_eq!(plan.pixel(0, 0, read)[0], 3_958.0);
+}

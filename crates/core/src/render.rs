@@ -1,5 +1,7 @@
 pub type Pixel = [f32; 4];
 
+const HALF_PIXEL_LIMIT: i64 = 1 << (f32::MANTISSA_DIGITS - 1);
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Edge {
@@ -145,8 +147,8 @@ impl FramePlan {
         }
         let axis_range = |axis: usize, start: i32, end: i32, first: f32, second: f32| {
             // バイリニア参照と CPU/CUDA の丸め差に備えて余白を取る。
-            let left = ((min[axis] - second.abs() - 0.5).floor() as i32).saturating_sub(1);
-            let right = ((max[axis] + second.abs() - 0.5).floor() as i32).saturating_add(3);
+            let left = ((min[axis] - second.abs() - 0.5).floor() as i64).saturating_sub(1);
+            let right = ((max[axis] + second.abs() - 0.5).floor() as i64).saturating_add(3);
             if self.edge <= Edge::Repeat as u32 {
                 let period = (end - start)
                     * if self.edge == Edge::Unfold as u32 {
@@ -154,15 +156,26 @@ impl FramePlan {
                     } else {
                         1
                     };
-                if i64::from(right) - i64::from(left) >= i64::from(period) {
+                let span = right.saturating_sub(left);
+                if span >= i64::from(period) {
                     return (start, start + period);
                 }
-                (left, right)
+                // 遠方の画素中心は f32 で表せないので、一周期の近くに中間面を置く。
+                if left < -HALF_PIXEL_LIMIT || right > HALF_PIXEL_LIMIT {
+                    let first =
+                        start + (left - i64::from(start)).rem_euclid(i64::from(period)) as i32;
+                    (first, first + span as i32)
+                } else {
+                    (left as i32, right as i32)
+                }
             } else {
                 let halo = first.abs().ceil() as i32 + 1;
                 let low = start - halo;
                 let high = end + halo;
-                (left.clamp(low, high - 1), right.clamp(low + 1, high))
+                (
+                    left.clamp(i64::from(low), i64::from(high - 1)) as i32,
+                    right.clamp(i64::from(low + 1), i64::from(high)) as i32,
+                )
             }
         };
         let (left, right) = axis_range(0, self.bounds.left, self.bounds.right, ax, bx);
@@ -207,7 +220,7 @@ impl FramePlan {
         let raster = blur_axis(point, axis, |p| {
             interpolate(p, |x, y| match intermediate {
                 Some((rect, samples)) => self.intermediate_sample(rect, samples, x, y),
-                None => self.blur_intermediate_pixel(x, y, read),
+                None => self.blur_first([x as f32 + 0.5, y as f32 + 0.5], read),
             })
         });
         if raster_weight == 1.0 {
@@ -283,18 +296,19 @@ impl FramePlan {
         blend_pixels(pixel, wide(), blend)
     }
 
-    fn intermediate_sample(self, rect: Rect, pixels: &[Pixel], x: i32, y: i32) -> Pixel {
-        let map = |value: i32, start: i32, end: i32, size: i32| {
+    fn intermediate_sample(self, rect: Rect, pixels: &[Pixel], x: i64, y: i64) -> Pixel {
+        let map = |value: i64, start: i32, end: i32, size: i32| {
+            let (start, end) = (i64::from(start), i64::from(end));
             if (start..end).contains(&value) {
-                return i64::from(value);
+                return value;
             }
             match self.edge {
                 0 | 1 => {
                     let period = i64::from(size) * if self.edge == 0 { 2 } else { 1 };
-                    i64::from(start) + (i64::from(value) - i64::from(start)).rem_euclid(period)
+                    start + (value - start).rem_euclid(period)
                 }
-                2 => i64::from(value.clamp(start, end - 1)),
-                _ => i64::from(value),
+                2 => value.clamp(start, end - 1),
+                _ => value,
             }
         };
         let x = map(x, rect.left, rect.right, self.bounds.width()) - i64::from(rect.left);
@@ -320,7 +334,14 @@ impl FramePlan {
             if size <= 0.0 || radius == 0.0 || width == 0.0 {
                 continue;
             }
-            let local = (point[axis] - starts[axis] as f32).rem_euclid(size);
+            let offset = point[axis] - starts[axis] as f32;
+            let local = if offset.abs() >= HALF_PIXEL_LIMIT as f32 {
+                let pixel = point[axis].floor();
+                (pixel as i64 - i64::from(starts[axis])).rem_euclid(i64::from(sizes[axis])) as f32
+                    + (point[axis] - pixel)
+            } else {
+                offset.rem_euclid(size)
+            };
             let weight = (1.0 - local.min(size - local) / width).max(0.0);
             let weight = weight * weight * (3.0 - 2.0 * weight);
             if weight == 0.0 {
@@ -350,12 +371,13 @@ impl FramePlan {
         })
     }
 
-    fn map(self, value: i32, start: i32, end: i32) -> Option<i32> {
+    fn map(self, value: i64, start: i32, end: i32) -> Option<i32> {
+        let (start, end) = (i64::from(start), i64::from(end));
         if (start..end).contains(&value) {
-            return Some(value);
+            return Some(value as i32);
         }
-        let size = i64::from(end) - i64::from(start);
-        let i = i64::from(value) - i64::from(start);
+        let size = end - start;
+        let i = value - start;
         if size <= 0 {
             return None;
         }
@@ -368,7 +390,7 @@ impl FramePlan {
             2 => i.clamp(0, size - 1),
             _ => return None,
         };
-        Some((i64::from(start) + mapped) as i32)
+        Some((start + mapped) as i32)
     }
 }
 
@@ -397,11 +419,11 @@ fn blend_pixels(left: Pixel, right: Pixel, amount: f32) -> Pixel {
     std::array::from_fn(|i| left[i] + (right[i] - left[i]) * amount)
 }
 
-fn interpolate(point: [f32; 2], at: impl Fn(i32, i32) -> Pixel) -> Pixel {
+fn interpolate(point: [f32; 2], at: impl Fn(i64, i64) -> Pixel) -> Pixel {
     let [x, y] = point.map(|value| value - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
     let (u, v) = (x - x0, y - y0);
-    let (x, y) = (x0 as i32, y0 as i32);
+    let (x, y) = (x0 as i64, y0 as i64);
     let a = at(x, y);
     if u == 0.0 && v == 0.0 {
         return a;
