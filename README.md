@@ -40,7 +40,21 @@ After Effects と Premiere Pro で、画面の移動・回転・拡縮、色収�
 
 プリセットは手持ち、パンチ、ベースヒット、RGB グリッチ、フィルムの揺れ、地震、微振動、レンズの色収差、ドリームパルス、ストロボの10種類です。ベースヒットは拡大と RGB 別拡縮を組み合わせます。プリセット使用中も共通の**強さ**でかかり具合を調整できます。
 
-### ビルドと配置
+## ダウンロードと配置
+
+[GitHub Releases](https://github.com/YukiWorks432/kinejolt/releases) の **Assets** から、OS に合う ZIP をダウンロードして展開します。
+
+| OS | ZIP | 展開後のプラグイン |
+| --- | --- | --- |
+| Windows x64 | `Kinejolt-windows-x64.zip` | `Kinejolt.aex` |
+| macOS arm64 | `Kinejolt-macos-arm64.zip` | `Kinejolt.plugin` |
+
+Adobe アプリを終了し、展開したプラグインを共有の MediaCore プラグインフォルダーへ配置してから起動します。
+
+- Windows の既定パスは C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore です。
+- macOS の既定パスは /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore です。バンドルにはアドホック署名が付きます。
+
+### ソースからのビルド
 
 対象は After Effects 27 と Premiere Pro 27 です。Windows x64 は CPU と対応 NVIDIA デバイスでの CUDA、macOS 15 以降の Apple Silicon は CPU を対象にしています。macOS の検証はビルド、テストとバンドル検査までです。
 
@@ -59,10 +73,11 @@ python scripts/package.py
 MACOSX_DEPLOYMENT_TARGET=15.0 python3 scripts/package.py
 ```
 
-梱包すると dist に Kinejolt.aex または Kinejolt.plugin ができます。Adobe アプリを終了し、成果物を共有の MediaCore プラグインフォルダーへ配置してから起動します。
+梱包すると dist にプラグインと配布用 ZIP ができます。
 
-- Windows の既定パスは C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore です。
-- macOS の既定パスは /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore です。ビルドしたバンドルにはローカル検査用のアドホック署名が付きます。
+### 新しいバージョンの配布
+
+配布する `main` のコミットに `v0.1.0` のような `vX.Y.Z` 形式のタグを付けて GitHub にプッシュすると、CI がタグのコミットをビルドし、両 OS の ZIP を下書き Release に添付します。CI の成功と Assets の2件を確認し、GitHub Releases で下書きを公開します。
 
 ## ライセンス
 

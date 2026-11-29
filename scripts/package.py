@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 def tool(*args: str) -> str:
@@ -94,6 +95,18 @@ def package_macos(library: Path, pipl_dir: Path, destination: Path) -> Path:
     return bundle
 
 
+def archive_package(package: Path, root: Path, platform: str) -> Path:
+    archive = package.parent / f"Kinejolt-{platform}.zip"
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as output:
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            output.write(root / name, name)
+        output.write(package, package.name)
+        if package.is_dir():
+            for member in sorted(package.rglob("*")):
+                output.write(member, member.relative_to(package.parent).as_posix())
+    return archive
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
     if sys.platform not in ("win32", "darwin"):
@@ -124,6 +137,7 @@ def main() -> None:
         pipl_dir = Path(executed["out_dir"]).parents[2]
         package = package_macos(library, pipl_dir, destination)
     print(package)
+    print(archive_package(package, root, "windows-x64" if windows else "macos-arm64"))
 
 
 if __name__ == "__main__":
