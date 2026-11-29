@@ -111,9 +111,13 @@ impl FramePlan {
         if self.blur == [0.0; 4] {
             return self.seam(point, read);
         }
-        // 半径内を画素間隔でサンプルし、大きな半径ではタップ数を制限する。
-        let across = self.blur[0].abs().max(self.blur[1].abs()).min(8.0);
-        let cross = self.blur[2].abs().max(self.blur[3].abs()).min(8.0);
+        let across = self.blur[0].abs().max(self.blur[1].abs());
+        let cross = self.blur[2].abs().max(self.blur[3].abs());
+        // アニメーション中も描画が飛ばないよう、半径6～8でサンプル方式を補間する。
+        let blend = ((across.max(cross) - 6.0) * 0.5).clamp(0.0, 1.0);
+        if blend == 1.0 {
+            return self.stratified_blur(point, read);
+        }
         let across_steps = across.ceil() as i32;
         let cross_steps = cross.ceil() as i32;
         let across_step = if across > 0.0 { across.recip() } else { 0.0 };
@@ -139,7 +143,35 @@ impl FramePlan {
                 total += weight;
             }
         }
-        pixel.map(|channel| channel / total)
+        let pixel = pixel.map(|channel| channel / total);
+        if blend == 0.0 {
+            return pixel;
+        }
+        let wide = self.stratified_blur(point, read);
+        std::array::from_fn(|channel| pixel[channel] + (wide[channel] - pixel[channel]) * blend)
+    }
+
+    fn stratified_blur(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {
+        const MAX_RADIUS: i32 = 128;
+        const SAMPLES: i32 = 2 * MAX_RADIUS + 1;
+        let mut pixel = [0.0; 4];
+        for i in -MAX_RADIUS..=MAX_RADIUS {
+            // 257 を法とする三乗は一対一で、中心を挟んだサンプルも対になる。
+            let j = (i * i * i + MAX_RADIUS).rem_euclid(SAMPLES) - MAX_RADIUS;
+            let u = i as f32 / MAX_RADIUS as f32;
+            let v = j as f32 / MAX_RADIUS as f32;
+            let sample = self.seam(
+                [
+                    point[0] + u * self.blur[0] + v * self.blur[2],
+                    point[1] + u * self.blur[1] + v * self.blur[3],
+                ],
+                read,
+            );
+            for channel in 0..4 {
+                pixel[channel] += sample[channel];
+            }
+        }
+        pixel.map(|channel| channel / SAMPLES as f32)
     }
 
     fn seam(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {

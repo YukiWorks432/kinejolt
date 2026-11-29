@@ -157,13 +157,33 @@ __device__ static Pixel seam(const Image& image, const FramePlan& plan, float x,
     return sample;
 }
 
-__device__ static Pixel filtered(const Image& image, const FramePlan& plan, float x, float y) {
-    if (plan.blur[0] == 0.0f && plan.blur[1] == 0.0f && plan.blur[2] == 0.0f && plan.blur[3] == 0.0f) {
-        return seam(image, plan, x, y);
+__device__ static Pixel stratified_blur(const Image& image, const FramePlan& plan, float x, float y) {
+    constexpr int max_radius = 128;
+    constexpr int samples = 2 * max_radius + 1;
+    Pixel sample = {};
+    for (int i = -max_radius; i <= max_radius; ++i) {
+        // CPU と同じ、中心対称で両軸を等間隔に覆うサンプルの組を使う。
+        int j = (i * i * i + max_radius) % samples;
+        if (j < 0) j += samples;
+        j -= max_radius;
+        float u = (float)i / max_radius;
+        float v = (float)j / max_radius;
+        Pixel tap = seam(image, plan,
+            x + u * plan.blur[0] + v * plan.blur[2],
+            y + u * plan.blur[1] + v * plan.blur[3]);
+        for (int c = 0; c < 4; ++c) sample.channels[c] += tap.channels[c];
     }
-    // CPU と同じ重みで半径内をサンプルする。
-    float across = fminf(fmaxf(fabsf(plan.blur[0]), fabsf(plan.blur[1])), 8.0f);
-    float cross = fminf(fmaxf(fabsf(plan.blur[2]), fabsf(plan.blur[3])), 8.0f);
+    for (int c = 0; c < 4; ++c) sample.channels[c] /= samples;
+    return sample;
+}
+
+__device__ static Pixel filtered(const Image& image, const FramePlan& plan, float x, float y) {
+    float across = fmaxf(fabsf(plan.blur[0]), fabsf(plan.blur[1]));
+    float cross = fmaxf(fabsf(plan.blur[2]), fabsf(plan.blur[3]));
+    float extent = fmaxf(across, cross);
+    if (extent == 0.0f) return seam(image, plan, x, y);
+    float blend = fminf(fmaxf((extent - 6.0f) * 0.5f, 0.0f), 1.0f);
+    if (blend == 1.0f) return stratified_blur(image, plan, x, y);
     int across_steps = (int)ceilf(across);
     int cross_steps = (int)ceilf(cross);
     float across_step = across > 0.0f ? 1.0f / across : 0.0f;
@@ -184,6 +204,10 @@ __device__ static Pixel filtered(const Image& image, const FramePlan& plan, floa
         }
     }
     for (int c = 0; c < 4; ++c) sample.channels[c] /= total;
+    if (blend != 0.0f) {
+        Pixel wide = stratified_blur(image, plan, x, y);
+        for (int c = 0; c < 4; ++c) sample.channels[c] += (wide.channels[c] - sample.channels[c]) * blend;
+    }
     return sample;
 }
 

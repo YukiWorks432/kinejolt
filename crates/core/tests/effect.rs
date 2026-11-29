@@ -203,6 +203,69 @@ fn blur_spreads_a_thin_source_through_intermediate_pixels() {
 }
 
 #[test]
+fn wide_blur_covers_thin_lines_along_its_axes() {
+    let mut settings = still();
+    settings.blur.enabled = true;
+    let bounds = Rect {
+        right: 265,
+        bottom: 265,
+        ..BOUNDS
+    };
+    let center = 132;
+    let vertical_line = |x, _| [f32::from(x == center), 0.0, 0.0, 1.0];
+    let horizontal_line = |_, y| [f32::from(y == center), 0.0, 0.0, 1.0];
+    for radius in [64, 128] {
+        for (direction, aspect) in [(0.0, 0.0), (90.0, 0.0), (0.0, 0.5), (90.0, 1.0)] {
+            settings.blur.value.radius = radius as f32;
+            settings.blur.value.direction = direction;
+            settings.blur.value.aspect = aspect;
+            let plan = settings.prepare(0.0, bounds, FULL);
+            let cross = (radius as f32 * aspect) as i32;
+            let [x_radius, y_radius] = if direction == 0.0 {
+                [radius, cross]
+            } else {
+                [cross, radius]
+            };
+            for x in -x_radius..=x_radius {
+                assert!(
+                    plan.pixel(center + x, center, vertical_line)[0] > 0.0,
+                    "radius={radius} direction={direction} aspect={aspect} x={x}"
+                );
+            }
+            for y in -y_radius..=y_radius {
+                assert!(
+                    plan.pixel(center, center + y, horizontal_line)[0] > 0.0,
+                    "radius={radius} direction={direction} aspect={aspect} y={y}"
+                );
+            }
+            assert!(plan.pixel(center + x_radius + 1, center, vertical_line)[0] < 0.00001);
+            assert!(plan.pixel(center, center + y_radius + 1, horizontal_line)[0] < 0.00001);
+        }
+    }
+}
+
+#[test]
+fn blur_varies_continuously_at_wide_sampling_boundaries() {
+    let mut settings = still();
+    settings.blur.enabled = true;
+    let bounds = Rect {
+        right: 25,
+        bottom: 25,
+        ..BOUNDS
+    };
+    let line = |x, _| [f32::from(x == 12), 0.0, 0.0, 1.0];
+    for boundary in [6.0, 8.0] {
+        settings.blur.value.radius = boundary - 0.001;
+        let below = settings.prepare(0.0, bounds, FULL);
+        settings.blur.value.radius = boundary + 0.001;
+        let above = settings.prepare(0.0, bounds, FULL);
+        for x in 3..=21 {
+            assert!((below.pixel(x, 12, line)[0] - above.pixel(x, 12, line)[0]).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
 fn exposure_direction_constrains_gain() {
     let mut settings = still();
     settings.exposure.enabled = true;
