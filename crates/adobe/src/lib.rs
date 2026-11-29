@@ -1,0 +1,109 @@
+use after_effects as ae;
+
+#[cfg(all(windows, feature = "cuda"))]
+mod ae_cuda;
+mod controls;
+mod cpu;
+#[cfg(all(windows, feature = "cuda"))]
+mod cuda;
+#[cfg(all(windows, feature = "cuda"))]
+mod pr_cuda;
+
+use controls::Id;
+
+#[derive(Default)]
+struct Plugin {
+    id: std::sync::OnceLock<ae::aegp::PluginId>,
+}
+
+ae::define_effect!(Plugin, (), Id);
+
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+unsafe extern "C" fn PluginMain(
+    cmd: ae::sys::PF_Cmd,
+    input: *mut ae::sys::PF_InData,
+    output: *mut ae::sys::PF_OutData,
+    params: *mut *mut ae::sys::PF_ParamDef,
+    layer: *mut ae::sys::PF_LayerDef,
+    extra: *mut std::ffi::c_void,
+) -> ae::sys::PF_Err {
+    unsafe { EffectMain(cmd, input, output, params, layer, extra) }
+}
+
+impl AdobePluginGlobal for Plugin {
+    fn params_setup(
+        &self,
+        params: &mut ae::Parameters<Id>,
+        _: ae::InData,
+        _: ae::OutData,
+    ) -> Result<(), ae::Error> {
+        controls::register(params)
+    }
+
+    fn handle_command(
+        &self,
+        command: ae::Command,
+        input: ae::InData,
+        mut output: ae::OutData,
+        params: &mut ae::Parameters<Id>,
+    ) -> Result<(), ae::Error> {
+        match command {
+            ae::Command::GlobalSetup if input.is_premiere() => {
+                let suite = ae::pf::suites::PixelFormat::new()?;
+                suite.clear_supported_pixel_formats(input.effect_ref())?;
+                suite.add_supported_pixel_format(
+                    input.effect_ref(),
+                    ae::pr::PixelFormat::Bgra4444_32f,
+                )?;
+                suite.add_supported_pixel_format(
+                    input.effect_ref(),
+                    ae::pr::PixelFormat::Bgra4444_8u,
+                )?;
+                input
+                    .effect()
+                    .effect_wants_checked_out_frames_to_match_render_pixel_format()?;
+            }
+            ae::Command::GlobalSetup => {
+                if let Ok(suite) = ae::aegp::suites::Utility::new()
+                    && let Ok(id) = suite.register_with_aegp("Kinejolt")
+                {
+                    let _ = self.id.set(id);
+                }
+            }
+            ae::Command::About => output.set_return_msg("Kinejolt 0.1.0"),
+            ae::Command::Render {
+                in_layer,
+                mut out_layer,
+            } => {
+                let settings = controls::read(|id| controls::ae_value(params, id))?;
+                cpu::classic(input, &in_layer, &mut out_layer, settings)?;
+            }
+            ae::Command::SmartPreRender { mut extra } => {
+                let settings = controls::read(|id| controls::ae_value(params, id))?;
+                cpu::pre_render(input, &mut extra, settings)?;
+                #[cfg(all(windows, feature = "cuda"))]
+                {
+                    let possible = ae_cuda::possible(&extra);
+                    extra.set_gpu_render_possible(possible);
+                }
+            }
+            ae::Command::SmartRender { extra } => {
+                cpu::smart(input, &extra)?;
+            }
+            #[cfg(all(windows, feature = "cuda"))]
+            ae::Command::GpuDeviceSetup { mut extra } => {
+                ae_cuda::setup(input, &mut output, &mut extra)
+            }
+            #[cfg(all(windows, feature = "cuda"))]
+            ae::Command::GpuDeviceSetdown { extra } => ae_cuda::teardown(&extra),
+            #[cfg(all(windows, feature = "cuda"))]
+            ae::Command::SmartRenderGpu { extra } => ae_cuda::render(input, &extra)?,
+            ae::Command::UserChangedParam { .. } | ae::Command::UpdateParamsUi => {
+                controls::visibility(params, input, self.id.get().copied())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

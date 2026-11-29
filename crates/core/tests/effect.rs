@@ -1,0 +1,201 @@
+use kinejolt_core::{Edge, Mode, Pixel, Rect, Settings, SpatialRgb};
+
+const BOUNDS: Rect = Rect {
+    left: 0,
+    top: 0,
+    right: 8,
+    bottom: 6,
+};
+const FULL: [f32; 2] = [1.0, 1.0];
+
+fn still() -> Settings {
+    let mut settings = Settings::default();
+    settings.motion.mode = Mode::Static;
+    settings
+}
+
+fn close(actual: Pixel, expected: Pixel) {
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).abs() < 1.0e-6, "{actual} != {expected}");
+    }
+}
+
+#[test]
+fn zero_amount_preserves_hdr_and_transparency() {
+    let mut settings = still();
+    settings.slide.enabled = true;
+    settings.rgb.enabled = true;
+    settings.rgb.value.shift = Some(([-8.0, 0.0, 8.0], 0.0));
+    settings.exposure.enabled = true;
+    settings.seam_blur = 3.0;
+    settings.motion.amount = 0.0;
+    let original = [1.25, -0.25, 0.1, 0.5];
+    let result = settings.prepare(0.75, BOUNDS, FULL).pixel(0, 0, |x, y| {
+        assert_eq!((x, y), (0, 0));
+        original
+    });
+    assert_eq!(result, original);
+}
+
+#[test]
+fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
+    let mut settings = still();
+    settings.slide.enabled = true;
+    settings.slide.value = [4.0, 2.0];
+    settings.motion.amount = 0.5;
+    let scaled = Rect {
+        right: 4,
+        bottom: 3,
+        ..BOUNDS
+    };
+    let plan = settings.prepare(0.0, scaled, [0.5, 0.5]);
+    // ソースは座標を色として返し、Y の半画素移動は線形補間で確認する。
+    close(
+        plan.pixel(2, 1, |x, y| [x as f32, y as f32, 0.0, 1.0]),
+        [1.0, 0.5, 0.0, 1.0],
+    );
+}
+
+#[test]
+fn edges_fold_repeat_extend_or_discard_at_both_sides() {
+    let mut settings = still();
+    settings.slide.enabled = true;
+    settings.slide.value = [2.0, 0.0];
+    let read = |x, _| [x as f32, 1.0, 0.0, 1.0];
+    for (edge, left, right) in [
+        (Edge::Unfold, [1.0, 1.0, 0.0, 1.0], [6.0, 1.0, 0.0, 1.0]),
+        (Edge::Repeat, [6.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]),
+        (Edge::Clamp, [0.0, 1.0, 0.0, 1.0], [7.0, 1.0, 0.0, 1.0]),
+        (Edge::Transparent, [0.0; 4], [0.0; 4]),
+    ] {
+        settings.edge = edge;
+        settings.slide.value[0] = 2.0;
+        close(settings.prepare(0.0, BOUNDS, FULL).pixel(0, 2, read), left);
+        settings.slide.value[0] = -2.0;
+        close(settings.prepare(0.0, BOUNDS, FULL).pixel(7, 2, read), right);
+    }
+}
+
+#[test]
+fn seam_blur_softens_repeat_boundary_and_preserves_far_pixels() {
+    let mut settings = still();
+    settings.edge = Edge::Repeat;
+    settings.seam_width = 1.0;
+    let read = |x, _| [(x >= 4) as u8 as f32, 0.0, 0.0, 1.0];
+    let original = settings.prepare(0.0, BOUNDS, FULL);
+    settings.seam_blur = 2.0;
+    let blurred = settings.prepare(0.0, BOUNDS, FULL);
+    assert!(blurred.pixel(0, 3, read)[0] > original.pixel(0, 3, read)[0]);
+    assert!(blurred.pixel(7, 3, read)[0] < original.pixel(7, 3, read)[0]);
+    assert_eq!(blurred.pixel(3, 3, read), original.pixel(3, 3, read));
+}
+
+#[test]
+fn exposure_preserves_negative_hdr_and_alpha() {
+    let mut settings = still();
+    settings.exposure.enabled = true;
+    settings.exposure.value = 1.0;
+    let plan = settings.prepare(0.0, BOUNDS, FULL);
+    close(
+        plan.pixel(4, 2, |_, _| [1.5, -0.5, 0.25, 0.4]),
+        [3.0, -1.0, 0.5, 0.4],
+    );
+}
+
+#[test]
+fn rgb_scaling_and_shift_compose_with_an_independent_center() {
+    let mut settings = still();
+    settings.rgb.enabled = true;
+    settings.rgb.value = SpatialRgb {
+        scale: Some(([2.0, 1.0, 1.0], [0.0, 0.5])),
+        shift: Some(([1.0, 0.0, -1.0], 0.0)),
+        follow: Some(1.0),
+    };
+    let plan = settings.prepare(0.0, BOUNDS, FULL);
+    // 出力 x=3 の中心は 3.5。赤は (3.5-1)/2=1.25、青は 4.5 を読む。
+    let sample = |x, _| [x as f32, x as f32, x as f32, (x + 1) as f32 / 8.0];
+    close(plan.pixel(3, 3, sample), [0.75, 3.0, 4.0, 0.625]);
+}
+
+#[test]
+fn follow_slide_contributes_only_when_slide_moves() {
+    let mut settings = still();
+    settings.slide.enabled = true;
+    settings.rgb.enabled = true;
+    settings.rgb.value.follow = Some(1.0);
+    assert_eq!(settings.prepare(0.0, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
+    settings.motion.mode = Mode::Wiggle;
+    assert!((1..20).any(|frame| {
+        let plan = settings.prepare(f64::from(frame) / 30.0, BOUNDS, FULL);
+        plan.rgb_offset_x[0] != 0.0
+            && plan.rgb_offset_x[1] == 0.0
+            && plan.rgb_offset_x[0] == -plan.rgb_offset_x[2]
+    }));
+    settings.slide.enabled = false;
+    assert_eq!(settings.prepare(0.1, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
+}
+
+#[test]
+fn event_sync_controls_timing_without_sharing_operator_amplitudes() {
+    let mut settings = Settings::default();
+    settings.motion.mode = Mode::Hold;
+    settings.motion.duration = 0.3;
+    settings.motion.probability = 0.6;
+    settings.motion.sync = 1.0;
+    settings.slide.enabled = true;
+    settings.exposure.enabled = true;
+    settings.exposure.rate = 1.7;
+    settings.exposure.seed_offset = 7;
+    let state = |settings: Settings, frame| {
+        let plan = settings.prepare(f64::from(frame) / 60.0, BOUNDS, FULL);
+        (plan.slide[0] != 0.0, plan.exposure != 1.0)
+    };
+    assert!((0..180).any(|frame| state(settings, frame).0));
+    assert!((0..180).any(|frame| !state(settings, frame).0));
+    assert!((0..180).all(|frame| {
+        let (slide, exposure) = state(settings, frame);
+        slide == exposure
+    }));
+    settings.motion.sync = 0.0;
+    assert!((0..180).any(|frame| {
+        let (slide, exposure) = state(settings, frame);
+        slide != exposure
+    }));
+}
+
+#[test]
+fn same_time_and_seed_are_independent_of_evaluation_order() {
+    let mut settings = Settings::default();
+    settings.slide.enabled = true;
+    let time = 0.375;
+    for mode in [
+        Mode::Wiggle,
+        Mode::Burst,
+        Mode::Hold,
+        Mode::Spike,
+        Mode::Static,
+    ] {
+        settings.motion.mode = mode;
+        let before = settings.prepare(time, BOUNDS, FULL).slide;
+        for other in [-5.0, 8.0, 0.0, 0.5] {
+            let _ = settings.prepare(other, BOUNDS, FULL);
+        }
+        assert_eq!(settings.prepare(time, BOUNDS, FULL).slide, before);
+    }
+}
+
+#[test]
+fn all_ten_presets_can_change_an_image() {
+    let read = |x, y| [x as f32 * 0.25, y as f32 * 0.25, 0.25, 1.0];
+    for index in 0..10 {
+        let settings = Settings::preset(index).expect("選択可能なプリセット");
+        assert!(
+            (0..60).any(|frame| settings
+                .prepare(f64::from(frame) / 30.0, BOUNDS, FULL)
+                .pixel(3, 3, read)
+                != read(3, 3)),
+            "プリセット {index} が画素を変化させない"
+        );
+    }
+    assert!(Settings::preset(10).is_none());
+}

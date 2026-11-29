@@ -1,0 +1,199 @@
+use crate::{controls, cuda};
+use kinejolt_core::Rect;
+use premiere::{self as pr, sys};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+extern "C" fn xGPUFilterEntry(
+    version: u32,
+    index: *mut i32,
+    startup: sys::prBool,
+    _: sys::piSuitesPtr,
+    filter: *mut sys::PrGPUFilter,
+    info: *mut sys::PrGPUFilterInfo,
+) -> sys::prSuiteError {
+    boundary(|| {
+        if startup == 0 {
+            return Ok(());
+        }
+        if index.is_null()
+            || filter.is_null()
+            || info.is_null()
+            || version < sys::PrSDKGPUFilterInterfaceVersion
+            || unsafe { *index } != 0
+        {
+            return Err(pr::Error::InvalidParms);
+        }
+        unsafe {
+            *filter = sys::PrGPUFilter {
+                CreateInstance: Some(create),
+                DisposeInstance: Some(dispose),
+                GetFrameDependencies: Some(dependencies),
+                Precompute: None,
+                Render: Some(render),
+            };
+            (*info).outInterfaceVersion = sys::PrSDKGPUFilterInterfaceVersion;
+            // NULL の Match Name は、この DLL の PiPL に登録したソフトウェア効果を指す。
+            (*info).outMatchName = std::mem::zeroed();
+        }
+        Ok(())
+    })
+}
+
+fn boundary(operation: impl FnOnce() -> Result<(), pr::Error>) -> sys::prSuiteError {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(Ok(())) => sys::suiteError_NoError,
+        Ok(Err(error)) => error as sys::prSuiteError,
+        Err(_) => sys::suiteError_Fail,
+    }
+}
+
+fn pica(suites: sys::piSuitesPtr) -> Result<pr::PicaBasicSuite, pr::Error> {
+    let suites = unsafe { suites.as_ref() }.ok_or(pr::Error::InvalidParms)?;
+    let utility = unsafe { suites.utilFuncs.as_ref() }.ok_or(pr::Error::InvalidParms)?;
+    let get = utility.getSPBasicSuite.ok_or(pr::Error::NotImplemented)?;
+    let basic = unsafe { get() };
+    if basic.is_null() {
+        return Err(pr::Error::NotImplemented);
+    }
+    Ok(pr::PicaBasicSuite::from_sp_basic_suite_raw(basic))
+}
+
+unsafe extern "C" fn create(pointer: *mut sys::PrGPUFilterInstance) -> sys::prSuiteError {
+    boundary(|| {
+        let instance = unsafe { pointer.as_mut() }.ok_or(pr::Error::InvalidParms)?;
+        let _pica = pica(instance.piSuites)?;
+        let gpu = pr::suites::GPUDevice::new()?;
+        let device = gpu.device_info(instance.inDeviceIndex)?;
+        if device.outDeviceFramework != sys::PrGPUDeviceFramework_PrGPUDeviceFramework_CUDA
+            || device.outMeetsMinimumRequirementsForAcceleration == 0
+        {
+            return Err(pr::Error::NotImplemented);
+        }
+        // CreateInstance で断ると対象ノードをソフトウェア経路で描画する。
+        let kernel = cuda::Kernel::load(device.outContextHandle, device.outCommandQueueHandle)
+            .map_err(pr_error)?;
+        instance.ioPrivatePluginData = Box::into_raw(Box::new(kernel)).cast();
+        instance.outIsRealtime = 0;
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn dispose(pointer: *mut sys::PrGPUFilterInstance) -> sys::prSuiteError {
+    boundary(|| {
+        let instance = unsafe { pointer.as_mut() }.ok_or(pr::Error::InvalidParms)?;
+        let data = instance.ioPrivatePluginData;
+        instance.ioPrivatePluginData = std::ptr::null_mut();
+        if !data.is_null() {
+            unsafe { drop(Box::from_raw(data.cast::<cuda::Kernel>())) };
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn dependencies(
+    _: *mut sys::PrGPUFilterInstance,
+    _: *const sys::PrGPUFilterRenderParams,
+    _: *mut i32,
+    _: *mut sys::PrGPUFilterFrameDependency,
+) -> sys::prSuiteError {
+    // 現在のフレームはホストが暗黙に渡す。
+    sys::suiteError_NotImplemented
+}
+
+unsafe extern "C" fn render(
+    pointer: *mut sys::PrGPUFilterInstance,
+    parameters: *const sys::PrGPUFilterRenderParams,
+    frames: *const sys::PPixHand,
+    count: sys::csSDK_size_t,
+    out: *mut sys::PPixHand,
+) -> sys::prSuiteError {
+    boundary(|| {
+        let instance = unsafe { pointer.as_ref() }.ok_or(pr::Error::InvalidParms)?;
+        if count == 0 || parameters.is_null() || frames.is_null() || out.is_null() {
+            return Err(pr::Error::InvalidParms);
+        }
+        let kernel = unsafe { instance.ioPrivatePluginData.cast::<cuda::Kernel>().as_ref() }
+            .ok_or(pr::Error::NotImplemented)?;
+        let _pica = pica(instance.piSuites)?;
+        let frame = unsafe { *frames };
+        let ppix = pr::suites::PPix::new()?;
+        let gpu = pr::suites::GPUDevice::new()?;
+        let video = pr::suites::VideoSegment::new()?;
+        let render = pr::RenderParams::from_raw(parameters);
+        let time = render.clip_time();
+        let tick_rate = pr::suites::Time::new()?.ticks_per_second()?;
+        if tick_rate <= 0 {
+            return Err(pr::Error::InvalidParms);
+        }
+        let settings = controls::read(|id| {
+            let index = id.parameter_index() as i32 - 1;
+            let value = match video.param(instance.inNodeID, index, time)? {
+                pr::Param::Int8(value) => f64::from(value),
+                pr::Param::Int16(value) => f64::from(value),
+                pr::Param::Int32(value) => f64::from(value),
+                pr::Param::Bool(value) => f64::from(u8::from(value)),
+                pr::Param::Float32(value) => f64::from(value),
+                pr::Param::Float64(value) => value,
+                _ => return Err(pr::Error::InvalidParms),
+            };
+            Ok(controls::checked(id, value))
+        })?;
+        let format = ppix.pixel_format(frame)?;
+        let cuda_format = match format {
+            pr::PixelFormat::GpuBgra4444_32f => cuda::Format::PrBgraF32,
+            pr::PixelFormat::GpuBgra4444_16f => cuda::Format::PrBgraF16,
+            _ => return Err(pr::Error::NotImplemented),
+        };
+        let bounds = ppix.bounds(frame)?;
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: bounds.right - bounds.left,
+            bottom: bounds.bottom - bounds.top,
+        };
+        let (x, y) = render.downsample_factor();
+        let scale = [x, y].map(|value| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                1.0
+            }
+        });
+        let plan = settings.prepare(time as f64 / tick_rate as f64, rect, scale);
+        let make_image = |frame| {
+            cuda::Image::new(
+                gpu.gpu_ppix_data(frame)?,
+                i64::from(ppix.row_bytes(frame)?),
+                rect,
+                cuda_format,
+            )
+            .map_err(pr_error)
+        };
+        let input = make_image(frame)?;
+        let (par_num, par_den) = ppix.pixel_aspect_ratio(frame)?;
+        let output = gpu.create_gpu_ppix(
+            instance.inDeviceIndex,
+            format,
+            rect.width(),
+            rect.height(),
+            par_num as i32,
+            par_den as i32,
+            render.render_field_type(),
+        )?;
+        let result = make_image(output)
+            .and_then(|image| kernel.render(input, image, plan).map_err(pr_error));
+        if result.is_err() {
+            let _ = ppix.dispose(output);
+        } else {
+            unsafe { *out = output };
+        }
+        result
+    })
+}
+
+fn pr_error(error: cuda::Failure) -> pr::Error {
+    error.report();
+    pr::Error::Fail
+}

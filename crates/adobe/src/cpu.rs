@@ -1,0 +1,320 @@
+use crate::ae;
+use kinejolt_core::{FramePlan, Pixel, Rect, Settings};
+
+pub(crate) fn classic(
+    input: ae::InData,
+    source: &ae::Layer,
+    output: &mut ae::Layer,
+    settings: Settings,
+) -> Result<(), ae::Error> {
+    let plan = settings.prepare(seconds(input), rectangle(source)?, preview(input));
+    render(input, source, output, plan)
+}
+
+pub(crate) fn pre_render(
+    input: ae::InData,
+    extra: &mut ae::PreRenderExtra,
+    settings: Settings,
+) -> Result<(), ae::Error> {
+    let preview = preview(input);
+    let frame = Rect {
+        left: 0,
+        top: 0,
+        right: (input.width() as f32 * preview[0]).ceil() as i32,
+        bottom: (input.height() as f32 * preview[1]).ceil() as i32,
+    };
+    let requested = extra.output_request();
+    let mut request = requested;
+    // 反復や逆変換で、出力の部分矩形から離れた入力画素が必要になる。
+    request.rect = sdk_rect(frame).into();
+    request.channel_mask = ae::sys::PF_ChannelMask_ARGB as _;
+    request.preserve_rgb_of_zero_alpha = 1;
+    let layer = extra.callbacks().checkout_layer(
+        0,
+        0,
+        &request,
+        input.current_time(),
+        input.time_step(),
+        input.time_scale(),
+    )?;
+    let sdk_bounds = ae::Rect::from(layer.max_result_rect);
+    let bounds = if frame.width() > 0 && frame.height() > 0 {
+        frame
+    } else {
+        Rect {
+            left: sdk_bounds.left,
+            top: sdk_bounds.top,
+            right: sdk_bounds.right,
+            bottom: sdk_bounds.bottom,
+        }
+    };
+    let plan = settings.prepare(seconds(input), bounds, preview);
+    extra.set_max_result_rect(sdk_rect(bounds));
+    let requested = ae::Rect::from(requested.rect);
+    let left = requested.left.max(bounds.left);
+    let top = requested.top.max(bounds.top);
+    extra.set_result_rect(ae::Rect {
+        left,
+        top,
+        right: requested.right.min(bounds.right).max(left),
+        bottom: requested.bottom.min(bounds.bottom).max(top),
+    });
+    extra.set_pre_render_data(plan);
+    Ok(())
+}
+
+pub(crate) fn smart(input: ae::InData, extra: &ae::SmartRenderExtra) -> Result<(), ae::Error> {
+    smart_worlds(extra, |source, output, plan| {
+        render(input, source, output, plan)
+    })
+}
+
+pub(crate) fn smart_worlds(
+    extra: &ae::SmartRenderExtra,
+    run: impl FnOnce(&mut ae::Layer, &mut ae::Layer, FramePlan) -> Result<(), ae::Error>,
+) -> Result<(), ae::Error> {
+    let plan = *extra
+        .pre_render_data::<FramePlan>()
+        .ok_or(ae::Error::BadCallbackParameter)?;
+    let callbacks = extra.callbacks();
+    let Some(mut source) = callbacks.checkout_layer_pixels(0)? else {
+        return Ok(());
+    };
+    let result = (|| {
+        if let Some(mut output) = callbacks.checkout_output()? {
+            run(&mut source, &mut output, plan)?;
+        }
+        Ok(())
+    })();
+    result.and(callbacks.checkin_layer_pixels(0))
+}
+
+pub(crate) fn rectangle(layer: &ae::Layer) -> Result<Rect, ae::Error> {
+    let origin = layer.origin();
+    let width = i32::try_from(layer.width()).map_err(|_| ae::Error::BadCallbackParameter)?;
+    let height = i32::try_from(layer.height()).map_err(|_| ae::Error::BadCallbackParameter)?;
+    Ok(Rect {
+        left: origin.h,
+        top: origin.v,
+        right: origin
+            .h
+            .checked_add(width)
+            .ok_or(ae::Error::BadCallbackParameter)?,
+        bottom: origin
+            .v
+            .checked_add(height)
+            .ok_or(ae::Error::BadCallbackParameter)?,
+    })
+}
+
+fn sdk_rect(rect: Rect) -> ae::Rect {
+    ae::Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+fn seconds(input: ae::InData) -> f64 {
+    f64::from(input.current_time()) / f64::from(input.time_scale().max(1))
+}
+
+fn preview(input: ae::InData) -> [f32; 2] {
+    [
+        f32::from(input.downsample_x()),
+        f32::from(input.downsample_y()),
+    ]
+    .map(|scale| {
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Argb8,
+    Argb16,
+    Argb32,
+    Bgra8,
+    Bgra32,
+}
+
+impl Format {
+    fn for_layer(input: ae::InData, layer: &ae::Layer) -> Result<Self, ae::Error> {
+        if input.is_premiere() {
+            return match ae::pf::suites::PixelFormat::new()?.pixel_format(layer)? {
+                ae::pr::PixelFormat::Bgra4444_8u => Ok(Self::Bgra8),
+                ae::pr::PixelFormat::Bgra4444_32f => Ok(Self::Bgra32),
+                ae::pr::PixelFormat::Argb4444_8u => Ok(Self::Argb8),
+                _ => Err(ae::Error::BadCallbackParameter),
+            };
+        }
+        match layer.bit_depth() {
+            8 => Ok(Self::Argb8),
+            16 => Ok(Self::Argb16),
+            32 => Ok(Self::Argb32),
+            _ => Err(ae::Error::BadCallbackParameter),
+        }
+    }
+
+    fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Argb8 | Self::Bgra8 => 4,
+            Self::Argb16 => 8,
+            Self::Argb32 | Self::Bgra32 => 16,
+        }
+    }
+
+    fn indices(self) -> [usize; 4] {
+        match self {
+            Self::Argb8 | Self::Argb16 | Self::Argb32 => [1, 2, 3, 0],
+            Self::Bgra8 | Self::Bgra32 => [2, 1, 0, 3],
+        }
+    }
+
+    fn straight(self) -> bool {
+        matches!(self, Self::Bgra8 | Self::Bgra32)
+    }
+
+    fn decode(self, bytes: &[u8]) -> Pixel {
+        let mut rgba = self.indices().map(|i| match self {
+            Self::Argb8 | Self::Bgra8 => f32::from(bytes[i]) / 255.0,
+            Self::Argb16 => {
+                f32::from(u16::from_ne_bytes([bytes[i * 2], bytes[i * 2 + 1]])) / 32_768.0
+            }
+            Self::Argb32 | Self::Bgra32 => {
+                f32::from_ne_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+            }
+        });
+        if self.straight() {
+            let alpha = rgba[3];
+            for channel in &mut rgba[..3] {
+                *channel *= alpha;
+            }
+        }
+        rgba
+    }
+
+    fn encode(self, mut rgba: Pixel, bytes: &mut [u8]) {
+        if self.straight() {
+            let alpha = rgba[3];
+            for channel in &mut rgba[..3] {
+                *channel = if alpha > 0.0 { *channel / alpha } else { 0.0 };
+            }
+        }
+        for (value, i) in rgba.into_iter().zip(self.indices()) {
+            match self {
+                Self::Argb8 | Self::Bgra8 => {
+                    bytes[i] = (value.clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                Self::Argb16 => bytes[i * 2..i * 2 + 2].copy_from_slice(
+                    &((value.clamp(0.0, 1.0) * 32_768.0).round() as u16).to_ne_bytes(),
+                ),
+                Self::Argb32 | Self::Bgra32 => {
+                    bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes())
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    rect: Rect,
+    stride: usize,
+    upside_down: bool,
+    format: Format,
+}
+
+impl Layout {
+    fn new(input: ae::InData, layer: &ae::Layer) -> Result<Self, ae::Error> {
+        let rect = rectangle(layer)?;
+        let format = Format::for_layer(input, layer)?;
+        let stride = layer.buffer_stride();
+        if stride < layer.width() * format.bytes_per_pixel()
+            || stride.checked_mul(layer.height()).is_none()
+        {
+            return Err(ae::Error::BadCallbackParameter);
+        }
+        // Premiere のネイティブ BGRA は左下を先頭とする。
+        Ok(Self {
+            rect,
+            stride,
+            upside_down: (layer.row_bytes() < 0) ^ format.straight(),
+            format,
+        })
+    }
+
+    fn row(self, y: i32) -> usize {
+        let y = if self.upside_down {
+            self.rect.bottom - 1 - y
+        } else {
+            y - self.rect.top
+        };
+        y as usize * self.stride
+    }
+
+    fn range(self, x: i32, y: i32) -> Option<std::ops::Range<usize>> {
+        if !(self.rect.left..self.rect.right).contains(&x)
+            || !(self.rect.top..self.rect.bottom).contains(&y)
+        {
+            return None;
+        }
+        let size = self.format.bytes_per_pixel();
+        let offset = self.row(y) + (x - self.rect.left) as usize * size;
+        Some(offset..offset + size)
+    }
+}
+
+fn render(
+    input: ae::InData,
+    source: &ae::Layer,
+    output: &mut ae::Layer,
+    plan: FramePlan,
+) -> Result<(), ae::Error> {
+    if output.width() == 0 || output.height() == 0 {
+        return Ok(());
+    }
+    let destination = Layout::new(input, output)?;
+    let output_bytes = output.buffer_mut();
+    if source.width() == 0 || source.height() == 0 {
+        output_bytes.fill(0);
+        return Ok(());
+    }
+    let source_layout = Layout::new(input, source)?;
+    let source_bytes = source.buffer();
+    let identity = plan.identity() && source_layout.format == destination.format;
+    let pixel_size = destination.format.bytes_per_pixel();
+    let read = |x, y| {
+        source_layout.range(x, y).map_or([0.0; 4], |range| {
+            source_layout.format.decode(&source_bytes[range])
+        })
+    };
+    for y in destination.rect.top..destination.rect.bottom {
+        if (y - destination.rect.top) % 32 == 0 {
+            input.interact().abort()?;
+        }
+        let offset = destination.row(y);
+        let row_size = destination.rect.width() as usize * pixel_size;
+        for (index, pixel) in output_bytes[offset..offset + row_size]
+            .chunks_exact_mut(pixel_size)
+            .enumerate()
+        {
+            let x = destination.rect.left + index as i32;
+            if identity {
+                if let Some(range) = source_layout.range(x, y) {
+                    pixel.copy_from_slice(&source_bytes[range]);
+                } else {
+                    pixel.fill(0);
+                }
+            } else {
+                destination.format.encode(plan.pixel(x, y, read), pixel);
+            }
+        }
+    }
+    Ok(())
+}
