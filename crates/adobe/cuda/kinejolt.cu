@@ -5,9 +5,9 @@ struct Rect {
 struct FramePlan {
     Rect bounds;
     unsigned int edge;
-    float slide[2], inverse_rotation[3], rgb_center[2];
+    float slide[2], inverse_rotation[3], transform_offset[2], rgb_center[2];
     float rgb_inverse_scale[3], rgb_offset_x[3], rgb_offset_y[3];
-    float blur[2], seam_blur[2], seam_width[2];
+    float blur[4], seam_blur[2], seam_width[2];
     float exposure;
 };
 
@@ -19,7 +19,7 @@ struct Image {
     unsigned int bottom_up;
 };
 
-static_assert(sizeof(FramePlan) == 112, "FramePlan ABI");
+static_assert(sizeof(FramePlan) == 128, "FramePlan ABI");
 static_assert(sizeof(Image) == 40, "Image ABI");
 
 struct Pixel {
@@ -158,13 +158,17 @@ __device__ static Pixel seam(const Image& image, const FramePlan& plan, float x,
 }
 
 __device__ static Pixel filtered(const Image& image, const FramePlan& plan, float x, float y) {
-    if (plan.blur[0] == 0.0f && plan.blur[1] == 0.0f) return seam(image, plan, x, y);
+    if (plan.blur[0] == 0.0f && plan.blur[1] == 0.0f && plan.blur[2] == 0.0f && plan.blur[3] == 0.0f) {
+        return seam(image, plan, x, y);
+    }
     Pixel sample = {};
     const float offset[3] = {0.0f, -1.0f, 1.0f};
     const float weight[3] = {0.5f, 0.25f, 0.25f};
     for (int j = 0; j < 3; ++j) {
         for (int i = 0; i < 3; ++i) {
-            Pixel tap = seam(image, plan, x + offset[i] * plan.blur[0], y + offset[j] * plan.blur[1]);
+            Pixel tap = seam(image, plan,
+                x + offset[i] * plan.blur[0] + offset[j] * plan.blur[2],
+                y + offset[i] * plan.blur[1] + offset[j] * plan.blur[3]);
             for (int c = 0; c < 4; ++c) sample.channels[c] += tap.channels[c] * weight[i] * weight[j];
         }
     }
@@ -180,12 +184,10 @@ extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan 
         return;
     }
 
-    float center_x = plan.bounds.left + (plan.bounds.right - plan.bounds.left) * 0.5f;
-    float center_y = plan.bounds.top + (plan.bounds.bottom - plan.bounds.top) * 0.5f;
-    float dx = x + 0.5f - center_x - plan.slide[0];
-    float dy = y + 0.5f - center_y - plan.slide[1];
-    float px = center_x + plan.inverse_rotation[0] * dx + plan.inverse_rotation[1] * dy;
-    float py = center_y - plan.inverse_rotation[2] * dx + plan.inverse_rotation[0] * dy;
+    float dx = x + 0.5f - plan.slide[0];
+    float dy = y + 0.5f - plan.slide[1];
+    float px = plan.transform_offset[0] + plan.inverse_rotation[0] * dx + plan.inverse_rotation[1] * dy;
+    float py = plan.transform_offset[1] - plan.inverse_rotation[2] * dx + plan.inverse_rotation[0] * dy;
     bool separated = false;
     for (int i = 0; i < 3; ++i) {
         separated |= plan.rgb_inverse_scale[i] != 1.0f || plan.rgb_offset_x[i] != 0.0f || plan.rgb_offset_y[i] != 0.0f;

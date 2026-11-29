@@ -292,6 +292,7 @@ version = "0.1.0"
 dependencies = [
  "after-effects",
  "kinejolt-core",
+ "objc2-core-foundation",
  "pipl",
  "premiere",
  "windows-sys",

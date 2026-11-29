@@ -77,14 +77,55 @@ pub struct SpatialRgb {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct Slide {
+    pub pixels: [f32; 2],
+    pub direction: f32,
+    pub spread: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rotation {
+    pub degrees: f32,
+    pub center: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Scale {
+    pub grow: f32,
+    pub shrink: f32,
+    pub center: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Blur {
+    pub radius: f32,
+    pub direction: f32,
+    pub aspect: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ExposureDirection {
+    #[default]
+    Both,
+    Brighten,
+    Darken,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Exposure {
+    pub ev: f32,
+    pub direction: ExposureDirection,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub motion: Motion,
-    pub slide: Operator<[f32; 2]>,
-    pub rotation: Operator<f32>,
-    pub scale: Operator<f32>,
+    pub slide: Operator<Slide>,
+    pub rotation: Operator<Rotation>,
+    pub scale: Operator<Scale>,
     pub rgb: Operator<SpatialRgb>,
-    pub blur: Operator<f32>,
-    pub exposure: Operator<f32>,
+    pub blur: Operator<Blur>,
+    pub exposure: Operator<Exposure>,
     pub edge: Edge,
     pub seam_blur: f32,
     pub seam_width: f32,
@@ -94,16 +135,34 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             motion: Motion::default(),
-            slide: Operator::new([36.0, 22.0]),
-            rotation: Operator::new(6.0),
-            scale: Operator::new(0.15),
+            slide: Operator::new(Slide {
+                pixels: [36.0, 22.0],
+                direction: 0.0,
+                spread: 0.0,
+            }),
+            rotation: Operator::new(Rotation {
+                degrees: 6.0,
+                center: [0.5; 2],
+            }),
+            scale: Operator::new(Scale {
+                grow: 0.15,
+                shrink: 0.0,
+                center: [0.5; 2],
+            }),
             rgb: Operator::new(SpatialRgb {
                 scale: None,
                 shift: None,
                 follow: None,
             }),
-            blur: Operator::new(6.0),
-            exposure: Operator::new(0.5),
+            blur: Operator::new(Blur {
+                radius: 6.0,
+                direction: 0.0,
+                aspect: 1.0,
+            }),
+            exposure: Operator::new(Exposure {
+                ev: 0.5,
+                direction: ExposureDirection::Both,
+            }),
             edge: Edge::Unfold,
             seam_blur: 0.0,
             seam_width: 12.0,
@@ -120,19 +179,21 @@ impl Settings {
             0 => {
                 operators[0] = true;
                 operators[1] = true;
-                settings.slide.value = [20.0, 14.0];
-                settings.rotation.value = 2.5;
+                settings.slide.value.pixels = [20.0, 14.0];
+                settings.rotation.value.degrees = 2.5;
             }
             1 => {
                 motion.mode = Mode::Burst;
                 operators = [true, true, true, false, true, false];
+                settings.scale.value.shrink = 0.15;
             }
             2 => {
                 motion.mode = Mode::Spike;
                 motion.frequency = 2.0;
                 operators[2] = true;
                 operators[5] = true;
-                settings.scale.value = 0.35;
+                settings.scale.value.grow = 0.35;
+                settings.scale.value.shrink = 0.35;
             }
             3 => {
                 motion.mode = Mode::Hold;
@@ -145,19 +206,19 @@ impl Settings {
                 motion.frequency = 8.0;
                 motion.duration = 1.0;
                 operators[0] = true;
-                settings.slide.value = [2.0, 4.0];
+                settings.slide.value.pixels = [2.0, 4.0];
             }
             5 => {
                 motion.frequency = 7.0;
                 operators[0] = true;
                 operators[1] = true;
-                settings.slide.value = [72.0, 54.0];
-                settings.rotation.value = 9.0;
+                settings.slide.value.pixels = [72.0, 54.0];
+                settings.rotation.value.degrees = 9.0;
             }
             6 => {
                 motion.frequency = 5.0;
                 operators[0] = true;
-                settings.slide.value = [2.0, 2.0];
+                settings.slide.value.pixels = [2.0, 2.0];
             }
             7 => {
                 motion.mode = Mode::Static;
@@ -168,13 +229,14 @@ impl Settings {
                 motion.frequency = 0.5;
                 operators[2] = true;
                 operators[4] = true;
-                settings.blur.value = 15.0;
+                settings.blur.value.radius = 15.0;
+                settings.scale.value.shrink = 0.15;
             }
             9 => {
                 motion.mode = Mode::Spike;
                 motion.frequency = 5.0;
                 operators[5] = true;
-                settings.exposure.value = 2.0;
+                settings.exposure.value.ev = 2.0;
             }
             _ => return None,
         }
@@ -200,14 +262,22 @@ impl Settings {
         };
         let slide = |time| {
             let level = strength(self.slide.enabled, self.slide.amount);
-            std::array::from_fn::<_, 2, _>(|i| {
-                self.slide.value[i]
-                    * preview[i]
-                    * level
-                    * motion.signal(time, self.slide.rate, self.slide.seed_offset, i as u32)
-            })
+            let signal = |lane| motion.signal(time, self.slide.rate, self.slide.seed_offset, lane);
+            let slide = self.slide.value;
+            let spread = if motion.mode != Mode::Static && slide.spread != 0.0 {
+                slide.spread * signal(7)
+            } else {
+                0.0
+            };
+            let x = slide.pixels[0] * level * signal(0);
+            let y = slide.pixels[1] * level * signal(1);
+            let (sin, cos) = (slide.direction + spread).to_radians().sin_cos();
+            [
+                (cos * x - sin * y) * preview[0],
+                (sin * x + cos * y) * preview[1],
+            ]
         };
-        let radians = (self.rotation.value
+        let radians = (self.rotation.value.degrees
             * op(
                 self.rotation.enabled,
                 self.rotation.amount,
@@ -216,16 +286,22 @@ impl Settings {
                 2,
             ))
         .to_radians();
-        let zoom = (1.0
-            + self.scale.value
-                * op(
-                    self.scale.enabled,
-                    self.scale.amount,
-                    self.scale.rate,
-                    self.scale.seed_offset,
-                    3,
-                ))
-        .max(0.01);
+        let scale_signal = op(
+            self.scale.enabled,
+            self.scale.amount,
+            self.scale.rate,
+            self.scale.seed_offset,
+            3,
+        );
+        let scale = self.scale.value;
+        let scale_range = if motion.mode == Mode::Static {
+            scale.grow - scale.shrink
+        } else if scale_signal >= 0.0 {
+            scale.grow
+        } else {
+            scale.shrink
+        };
+        let inverse_zoom = (1.0 + scale_range * scale_signal).max(0.01).recip();
         let rgb = op(
             self.rgb.enabled,
             self.rgb.amount,
@@ -251,7 +327,21 @@ impl Settings {
                 ]
             });
         let (rot_sin, rot_cos) = radians.sin_cos();
-        let blur = self.blur.value
+        let sin_x = rot_sin * preview[0] / preview[1];
+        let sin_y = rot_sin * preview[1] / preview[0];
+        let position = |center: [f32; 2]| {
+            [
+                bounds.left as f32 + bounds.width() as f32 * center[0],
+                bounds.top as f32 + bounds.height() as f32 * center[1],
+            ]
+        };
+        let [rx, ry] = position(self.rotation.value.center);
+        let [sx, sy] = position(scale.center);
+        let transform_offset = [
+            ((1.0 - rot_cos) * rx - sin_x * ry) * inverse_zoom + (1.0 - inverse_zoom) * sx,
+            (sin_y * rx + (1.0 - rot_cos) * ry) * inverse_zoom + (1.0 - inverse_zoom) * sy,
+        ];
+        let blur = self.blur.value.radius
             * op(
                 self.blur.enabled,
                 self.blur.amount,
@@ -260,27 +350,31 @@ impl Settings {
                 5,
             )
             .abs();
-        let ev = self.exposure.value
-            * op(
-                self.exposure.enabled,
-                self.exposure.amount,
-                self.exposure.rate,
-                self.exposure.seed_offset,
-                6,
-            );
+        let (blur_sin, blur_cos) = self.blur.value.direction.to_radians().sin_cos();
+        let blur_cross = blur * self.blur.value.aspect;
+        let exposure_signal = op(
+            self.exposure.enabled,
+            self.exposure.amount,
+            self.exposure.rate,
+            self.exposure.seed_offset,
+            6,
+        );
+        let ev = match self.exposure.value.direction {
+            ExposureDirection::Both => self.exposure.value.ev * exposure_signal,
+            ExposureDirection::Brighten => (self.exposure.value.ev * exposure_signal).abs(),
+            ExposureDirection::Darken => -(self.exposure.value.ev * exposure_signal).abs(),
+        };
         FramePlan {
             bounds,
             edge: self.edge as u32,
             slide: slide(seconds),
             inverse_rotation: [
-                rot_cos / zoom,
-                rot_sin / zoom * preview[0] / preview[1],
-                rot_sin / zoom * preview[1] / preview[0],
+                rot_cos * inverse_zoom,
+                sin_x * inverse_zoom,
+                sin_y * inverse_zoom,
             ],
-            rgb_center: [
-                bounds.left as f32 + bounds.width() as f32 * center[0],
-                bounds.top as f32 + bounds.height() as f32 * center[1],
-            ],
+            transform_offset,
+            rgb_center: position(center),
             rgb_inverse_scale: scales.map(|scale| (1.0 + (scale - 1.0) * rgb).max(0.01).recip()),
             rgb_offset_x: std::array::from_fn(|i| {
                 (distances[i] * cos * preview[0] + follow[0] * (i as f32 - 1.0)) * rgb
@@ -288,7 +382,12 @@ impl Settings {
             rgb_offset_y: std::array::from_fn(|i| {
                 (distances[i] * sin * preview[1] + follow[1] * (i as f32 - 1.0)) * rgb
             }),
-            blur: preview.map(|factor| blur * factor),
+            blur: [
+                blur * blur_cos * preview[0],
+                blur * blur_sin * preview[1],
+                -blur_cross * blur_sin * preview[0],
+                blur_cross * blur_cos * preview[1],
+            ],
             seam_blur: preview.map(|factor| self.seam_blur * motion.amount * factor),
             seam_width: preview.map(|factor| self.seam_width * factor),
             exposure: ev.exp2(),

@@ -6,6 +6,7 @@ mod controls;
 mod cpu;
 #[cfg(all(windows, feature = "cuda"))]
 mod cuda;
+mod locale;
 #[cfg(all(windows, feature = "cuda"))]
 mod pr_cuda;
 
@@ -35,10 +36,10 @@ impl AdobePluginGlobal for Plugin {
     fn params_setup(
         &self,
         params: &mut ae::Parameters<Id>,
-        _: ae::InData,
+        input: ae::InData,
         _: ae::OutData,
     ) -> Result<(), ae::Error> {
-        controls::register(params)
+        controls::register(params, locale::japanese(input))
     }
 
     fn handle_command(

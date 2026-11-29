@@ -19,7 +19,15 @@ after-effects = { git = "https://github.com/virtualritz/after-effects.git", rev 
 premiere = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "0.3"
 
 [build-dependencies]
 pipl = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17" }

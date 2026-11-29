@@ -17,11 +17,15 @@ def tool(*args: str) -> str:
 
 def verify_windows(binary: Path) -> None:
     installer = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer"
-    binaries = tool(str(installer / "vswhere.exe"), "-latest", "-products", "*", "-find",
-                    r"VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe").splitlines()
-    if len(binaries) != 1:
-        raise RuntimeError("Visual Studio の dumpbin.exe が見つかりません。")
-    report = tool(binaries[0], "/headers", "/exports", str(binary))
+    install = tool(str(installer / "vswhere.exe"), "-latest", "-products", "*", "-requires",
+                   "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property",
+                   "installationPath").strip()
+    if not install:
+        raise RuntimeError("Visual Studio の x64 C++ ツールが見つかりません。")
+    vc = Path(install) / "VC"
+    version = (vc / "Auxiliary/Build/Microsoft.VCToolsVersion.default.txt").read_text().strip()
+    dumpbin = vc / "Tools/MSVC" / version / "bin/Hostx64/x64/dumpbin.exe"
+    report = tool(str(dumpbin), "/headers", "/exports", str(binary))
     names = ("PluginMain", "EffectMain", "PluginDataEntryFunction2", "xGPUFilterEntry")
     if not re.search(r"(?m)^\s*8664 machine", report) or not all(
         re.search(rf"(?m)^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+{name}\b", report)

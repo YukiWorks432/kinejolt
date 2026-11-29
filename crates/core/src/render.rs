@@ -36,11 +36,12 @@ pub struct FramePlan {
     pub edge: u32,
     pub slide: [f32; 2],
     pub inverse_rotation: [f32; 3],
+    pub transform_offset: [f32; 2],
     pub rgb_center: [f32; 2],
     pub rgb_inverse_scale: [f32; 3],
     pub rgb_offset_x: [f32; 3],
     pub rgb_offset_y: [f32; 3],
-    pub blur: [f32; 2],
+    pub blur: [f32; 4],
     pub seam_blur: [f32; 2],
     pub seam_width: [f32; 2],
     pub exposure: f32,
@@ -51,7 +52,7 @@ impl FramePlan {
         self.slide == [0.0; 2]
             && self.inverse_rotation == [1.0, 0.0, 0.0]
             && !self.separated()
-            && self.blur == [0.0; 2]
+            && self.blur == [0.0; 4]
             && !self.has_seam_blur()
             && self.exposure == 1.0
     }
@@ -61,14 +62,12 @@ impl FramePlan {
         if self.identity() {
             return read(x, y);
         }
-        let center_x = self.bounds.left as f32 + self.bounds.width() as f32 * 0.5;
-        let center_y = self.bounds.top as f32 + self.bounds.height() as f32 * 0.5;
-        let dx = x as f32 + 0.5 - center_x - self.slide[0];
-        let dy = y as f32 + 0.5 - center_y - self.slide[1];
+        let dx = x as f32 + 0.5 - self.slide[0];
+        let dy = y as f32 + 0.5 - self.slide[1];
         let [cos, sin_x, sin_y] = self.inverse_rotation;
         let point = [
-            center_x + cos * dx + sin_x * dy,
-            center_y - sin_y * dx + cos * dy,
+            self.transform_offset[0] + cos * dx + sin_x * dy,
+            self.transform_offset[1] - sin_y * dx + cos * dy,
         ];
         if self.separated() {
             let mut pixel = [0.0_f32; 4];
@@ -109,14 +108,17 @@ impl FramePlan {
     }
 
     fn filtered(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {
-        if self.blur == [0.0; 2] {
+        if self.blur == [0.0; 4] {
             return self.seam(point, read);
         }
         let mut pixel = [0.0; 4];
         for (j, wy) in [(0.0, 0.5), (-1.0, 0.25), (1.0, 0.25)] {
             for (i, wx) in [(0.0, 0.5), (-1.0, 0.25), (1.0, 0.25)] {
                 let sample = self.seam(
-                    [point[0] + i * self.blur[0], point[1] + j * self.blur[1]],
+                    [
+                        point[0] + i * self.blur[0] + j * self.blur[2],
+                        point[1] + i * self.blur[1] + j * self.blur[3],
+                    ],
                     read,
                 );
                 for k in 0..4 {

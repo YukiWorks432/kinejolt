@@ -1,5 +1,8 @@
 use crate::ae;
-use kinejolt_core::{Edge, Mode, Motion, Operator, Settings, SpatialRgb};
+use kinejolt_core::{
+    Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, Mode, Motion, Operator,
+    Rotation, Scale, Settings, Slide as Translation, SpatialRgb,
+};
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,6 +66,16 @@ pub(crate) enum Id {
     Edge = 1056,
     SeamBlur = 1057,
     SeamWidth = 1058,
+    SlideDirection = 1059,
+    SlideSpread = 1060,
+    RotationCenterX = 1061,
+    RotationCenterY = 1062,
+    ZoomShrink = 1063,
+    ZoomCenterX = 1064,
+    ZoomCenterY = 1065,
+    BlurDirection = 1066,
+    BlurAspect = 1067,
+    EvDirection = 1068,
 }
 use Id::*;
 
@@ -103,6 +116,8 @@ const MODE_EN: [&str; 5] = ["Wiggle", "Burst", "Hold", "Spike", "Static"];
 const MODE_JA: [&str; 5] = ["ウィグル", "バースト", "保持", "スパイク", "静止"];
 const EDGE_EN: [&str; 4] = ["Unfold", "Repeat", "Clamp", "Transparent"];
 const EDGE_JA: [&str; 4] = ["鏡面反復", "反復", "端を延長", "透明"];
+const EV_EN: [&str; 3] = ["Both", "Brighten", "Darken"];
+const EV_JA: [&str; 3] = ["明暗両方", "明るく", "暗く"];
 const OCTAVES: [&str; 4] = ["1", "2", "3", "4"];
 const PRESET_EN: [&str; 11] = [
     "Manual",
@@ -266,6 +281,20 @@ const SPECS: &[Spec] = &[
         show: Enabled(Slide),
     },
     Spec {
+        id: SlideDirection,
+        en: "Slide Direction (deg)",
+        ja: "スライド方向 (度)",
+        kind: Kind::Number(-360.0, 360.0, 0.0, 1),
+        show: Enabled(Slide),
+    },
+    Spec {
+        id: SlideSpread,
+        en: "Slide Angle Spread (deg)",
+        ja: "角度分散 (度)",
+        kind: Kind::Number(0.0, 180.0, 0.0, 1),
+        show: Rate(Slide),
+    },
+    Spec {
         id: Rotate,
         en: "Rotation",
         ja: "回転",
@@ -301,6 +330,20 @@ const SPECS: &[Spec] = &[
         show: Enabled(Rotate),
     },
     Spec {
+        id: RotationCenterX,
+        en: "Rotation Center X",
+        ja: "回転の中心 X",
+        kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
+        show: Enabled(Rotate),
+    },
+    Spec {
+        id: RotationCenterY,
+        en: "Rotation Center Y",
+        ja: "回転の中心 Y",
+        kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
+        show: Enabled(Rotate),
+    },
+    Spec {
         id: Zoom,
         en: "Scale",
         ja: "拡縮",
@@ -330,9 +373,30 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         id: ZoomSize,
-        en: "Scale Change",
-        ja: "拡縮率",
-        kind: Kind::Percent(-99.0, 400.0, 15.0, 1),
+        en: "Scale Increase",
+        ja: "拡大率",
+        kind: Kind::Percent(0.0, 400.0, 15.0, 1),
+        show: Enabled(Zoom),
+    },
+    Spec {
+        id: ZoomShrink,
+        en: "Scale Decrease",
+        ja: "縮小率",
+        kind: Kind::Percent(0.0, 99.0, 0.0, 1),
+        show: Enabled(Zoom),
+    },
+    Spec {
+        id: ZoomCenterX,
+        en: "Scale Center X",
+        ja: "拡縮の中心 X",
+        kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
+        show: Enabled(Zoom),
+    },
+    Spec {
+        id: ZoomCenterY,
+        en: "Scale Center Y",
+        ja: "拡縮の中心 Y",
+        kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
         show: Enabled(Zoom),
     },
     Spec {
@@ -372,15 +436,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         id: RgbCenterX,
-        en: "Scale Center X",
-        ja: "拡縮の中心 X",
+        en: "RGB Scale Center X",
+        ja: "RGB 拡縮の中心 X",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
         show: RgbField(RgbScale),
     },
     Spec {
         id: RgbCenterY,
-        en: "Scale Center Y",
-        ja: "拡縮の中心 Y",
+        en: "RGB Scale Center Y",
+        ja: "RGB 拡縮の中心 Y",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
         show: RgbField(RgbScale),
     },
@@ -490,6 +554,20 @@ const SPECS: &[Spec] = &[
         show: Enabled(Blur),
     },
     Spec {
+        id: BlurDirection,
+        en: "Blur Direction (deg)",
+        ja: "ぼかし方向 (度)",
+        kind: Kind::Number(-360.0, 360.0, 0.0, 1),
+        show: Enabled(Blur),
+    },
+    Spec {
+        id: BlurAspect,
+        en: "Blur Aspect Ratio",
+        ja: "ぼかしの縦横比",
+        kind: Kind::Percent(0.0, 100.0, 100.0, 1),
+        show: Enabled(Blur),
+    },
+    Spec {
         id: Exposure,
         en: "Exposure",
         ja: "露出",
@@ -522,6 +600,13 @@ const SPECS: &[Spec] = &[
         en: "Exposure (EV)",
         ja: "露出 (EV)",
         kind: Kind::Number(-5.0, 5.0, 0.5, 2),
+        show: Enabled(Exposure),
+    },
+    Spec {
+        id: EvDirection,
+        en: "Exposure Direction",
+        ja: "明暗方向",
+        kind: Kind::Menu(&EV_EN, &EV_JA),
         show: Enabled(Exposure),
     },
     Spec {
@@ -577,10 +662,7 @@ impl Id {
     }
 }
 
-pub(crate) fn register(params: &mut ae::Parameters<Id>) -> Result<(), ae::Error> {
-    let jp = ae::pf::suites::App::new()
-        .and_then(|suite| suite.language())
-        .is_ok_and(|locale| locale.starts_with("ja"));
+pub(crate) fn register(params: &mut ae::Parameters<Id>, jp: bool) -> Result<(), ae::Error> {
     for spec in SPECS {
         let name = if jp { spec.ja } else { spec.en };
         let (min, max, default) = spec.kind.limits();
@@ -676,8 +758,31 @@ fn popup_labels(labels: &[&str]) -> Result<std::ffi::CString, ae::Error> {
         bytes.truncate(len as usize);
         bytes
     };
-    #[cfg(not(windows))]
-    let bytes = text.into_bytes();
+    #[cfg(target_os = "macos")]
+    let bytes = {
+        // PF のパラメーター名と同じシステムエンコードで選択肢を渡す。
+        use objc2_core_foundation::{CFRange, CFString};
+        let source = CFString::from_str(&text);
+        let encoding = CFString::system_encoding();
+        let length = source.length();
+        let size = CFString::maximum_size_for_encoding(length, encoding);
+        let mut bytes = vec![0_u8; size as usize];
+        let mut used = 0;
+        unsafe {
+            CFString::bytes(
+                &source,
+                CFRange::new(0, length),
+                encoding,
+                b'?',
+                false,
+                bytes.as_mut_ptr(),
+                size,
+                &mut used,
+            );
+        }
+        bytes.truncate(used as usize);
+        bytes
+    };
     std::ffi::CString::new(bytes).map_err(|_| ae::Error::InvalidParms)
 }
 
@@ -767,19 +872,47 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
         },
         slide: with_value(
             op(Slide, SlideAmount, SlideRate, SlideSeed)?,
-            [f(SlideX)?, f(SlideY)?],
+            Translation {
+                pixels: [f(SlideX)?, f(SlideY)?],
+                direction: f(SlideDirection)?,
+                spread: f(SlideSpread)?,
+            },
         ),
         rotation: with_value(
             op(Rotate, RotateAmount, RotateRate, RotateSeed)?,
-            f(Degrees)?,
+            Rotation {
+                degrees: f(Degrees)?,
+                center: [percent(RotationCenterX)?, percent(RotationCenterY)?],
+            },
         ),
         scale: with_value(
             op(Zoom, ZoomAmount, ZoomRate, ZoomSeed)?,
-            percent(ZoomSize)?,
+            Scale {
+                grow: percent(ZoomSize)?,
+                shrink: percent(ZoomShrink)?,
+                center: [percent(ZoomCenterX)?, percent(ZoomCenterY)?],
+            },
         ),
         rgb: with_value(op(Rgb, RgbAmount, RgbRate, RgbSeed)?, rgb),
-        blur: with_value(op(Blur, BlurAmount, BlurRate, BlurSeed)?, f(BlurSize)?),
-        exposure: with_value(op(Exposure, EvAmount, EvRate, EvSeed)?, f(Ev)?),
+        blur: with_value(
+            op(Blur, BlurAmount, BlurRate, BlurSeed)?,
+            BlurShape {
+                radius: f(BlurSize)?,
+                direction: f(BlurDirection)?,
+                aspect: percent(BlurAspect)?,
+            },
+        ),
+        exposure: with_value(
+            op(Exposure, EvAmount, EvRate, EvSeed)?,
+            ExposureGain {
+                ev: f(Ev)?,
+                direction: match integer(EvDirection)? {
+                    2 => ExposureDirection::Brighten,
+                    3 => ExposureDirection::Darken,
+                    _ => ExposureDirection::Both,
+                },
+            },
+        ),
         edge: match integer(Edge)? {
             2 => Edge::Repeat,
             3 => Edge::Clamp,

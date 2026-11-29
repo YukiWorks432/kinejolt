@@ -1,4 +1,4 @@
-use kinejolt_core::{Edge, Mode, Pixel, Rect, Settings, SpatialRgb};
+use kinejolt_core::{Edge, ExposureDirection, Mode, Pixel, Rect, Settings, SpatialRgb};
 
 const BOUNDS: Rect = Rect {
     left: 0,
@@ -41,7 +41,7 @@ fn zero_amount_preserves_hdr_and_transparency() {
 fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
     let mut settings = still();
     settings.slide.enabled = true;
-    settings.slide.value = [4.0, 2.0];
+    settings.slide.value.pixels = [4.0, 2.0];
     settings.motion.amount = 0.5;
     let scaled = Rect {
         right: 4,
@@ -60,7 +60,7 @@ fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
 fn edges_fold_repeat_extend_or_discard_at_both_sides() {
     let mut settings = still();
     settings.slide.enabled = true;
-    settings.slide.value = [2.0, 0.0];
+    settings.slide.value.pixels = [2.0, 0.0];
     let read = |x, _| [x as f32, 1.0, 0.0, 1.0];
     for (edge, left, right) in [
         (Edge::Unfold, [1.0, 1.0, 0.0, 1.0], [6.0, 1.0, 0.0, 1.0]),
@@ -69,9 +69,9 @@ fn edges_fold_repeat_extend_or_discard_at_both_sides() {
         (Edge::Transparent, [0.0; 4], [0.0; 4]),
     ] {
         settings.edge = edge;
-        settings.slide.value[0] = 2.0;
+        settings.slide.value.pixels[0] = 2.0;
         close(settings.prepare(0.0, BOUNDS, FULL).pixel(0, 2, read), left);
-        settings.slide.value[0] = -2.0;
+        settings.slide.value.pixels[0] = -2.0;
         close(settings.prepare(0.0, BOUNDS, FULL).pixel(7, 2, read), right);
     }
 }
@@ -94,12 +94,101 @@ fn seam_blur_softens_repeat_boundary_and_preserves_far_pixels() {
 fn exposure_preserves_negative_hdr_and_alpha() {
     let mut settings = still();
     settings.exposure.enabled = true;
-    settings.exposure.value = 1.0;
+    settings.exposure.value.ev = 1.0;
     let plan = settings.prepare(0.0, BOUNDS, FULL);
     close(
         plan.pixel(4, 2, |_, _| [1.5, -0.5, 0.25, 0.4]),
         [3.0, -1.0, 0.5, 0.4],
     );
+}
+
+#[test]
+fn slide_direction_turns_the_axes_before_preview_scaling() {
+    let mut settings = still();
+    settings.slide.enabled = true;
+    settings.slide.value.pixels = [2.0, 0.0];
+    settings.slide.value.direction = 90.0;
+    let read = |x, y| [x as f32, y as f32, 0.0, 1.0];
+    close(
+        settings.prepare(0.0, BOUNDS, [0.5, 1.0]).pixel(3, 3, read),
+        [3.0, 1.0, 0.0, 1.0],
+    );
+    settings.motion.mode = Mode::Wiggle;
+    settings.slide.value.direction = 0.0;
+    assert!((0..16).all(|frame| {
+        settings
+            .prepare(f64::from(frame) / 30.0, BOUNDS, FULL)
+            .slide[1]
+            == 0.0
+    }));
+    settings.slide.value.spread = 45.0;
+    assert!((0..16).any(|frame| {
+        settings
+            .prepare(f64::from(frame) / 30.0, BOUNDS, FULL)
+            .slide[1]
+            .abs()
+            > 0.1
+    }));
+}
+
+#[test]
+fn rotation_and_scale_use_separate_pivots() {
+    let mut settings = still();
+    settings.rotation.enabled = true;
+    settings.rotation.value.degrees = 90.0;
+    settings.rotation.value.center = [2.5 / 8.0, 2.5 / 6.0];
+    settings.scale.enabled = true;
+    settings.scale.value.grow = 1.0;
+    settings.scale.value.center = [0.5 / 8.0, 0.5 / 6.0];
+    let read = |x, y| [x as f32, y as f32, 0.0, 1.0];
+    close(
+        settings.prepare(0.0, BOUNDS, FULL).pixel(2, 3, read),
+        [1.5, 1.0, 0.0, 1.0],
+    );
+    settings.rotation.enabled = false;
+    settings.scale.value.grow = 0.0;
+    settings.scale.value.shrink = 0.5;
+    close(
+        settings.prepare(0.0, BOUNDS, FULL).pixel(2, 2, read),
+        [4.0, 4.0, 0.0, 1.0],
+    );
+}
+
+#[test]
+fn blur_direction_and_aspect_control_the_impulse_spread() {
+    let mut settings = still();
+    settings.blur.enabled = true;
+    settings.blur.value.radius = 1.0;
+    settings.blur.value.direction = 90.0;
+    settings.blur.value.aspect = 0.0;
+    let read = |x, y| [f32::from((x, y) == (3, 3)), 0.0, 0.0, 1.0];
+    let vertical = settings.prepare(0.0, BOUNDS, FULL);
+    close(vertical.pixel(3, 2, read), [0.25, 0.0, 0.0, 1.0]);
+    close(vertical.pixel(2, 3, read), [0.0, 0.0, 0.0, 1.0]);
+    settings.blur.value.aspect = 1.0;
+    close(
+        settings.prepare(0.0, BOUNDS, FULL).pixel(2, 3, read),
+        [0.125, 0.0, 0.0, 1.0],
+    );
+}
+
+#[test]
+fn exposure_direction_constrains_gain() {
+    let mut settings = still();
+    settings.exposure.enabled = true;
+    settings.exposure.value.ev = -1.0;
+    let read = |_, _| [0.5, 1.0, -0.5, 1.0];
+    for (direction, expected) in [
+        (ExposureDirection::Both, [0.25, 0.5, -0.25, 1.0]),
+        (ExposureDirection::Brighten, [1.0, 2.0, -1.0, 1.0]),
+        (ExposureDirection::Darken, [0.25, 0.5, -0.25, 1.0]),
+    ] {
+        settings.exposure.value.direction = direction;
+        close(
+            settings.prepare(0.0, BOUNDS, FULL).pixel(3, 3, read),
+            expected,
+        );
+    }
 }
 
 #[test]

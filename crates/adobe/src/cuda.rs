@@ -134,7 +134,7 @@ pub(crate) struct Image {
 }
 
 const _: () = assert!(std::mem::size_of::<Image>() == 40);
-const _: () = assert!(std::mem::size_of::<FramePlan>() == 112);
+const _: () = assert!(std::mem::size_of::<FramePlan>() == 128);
 
 impl Image {
     pub(crate) fn new(
