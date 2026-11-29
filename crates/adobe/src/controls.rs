@@ -21,23 +21,19 @@ pub(crate) enum Id {
     Sync = 1010,
     Octaves = 1011,
     Seed = 1012,
-    Slide = 1013,
     SlideAmount = 1014,
     SlideRate = 1015,
     SlideSeed = 1016,
     SlideX = 1017,
     SlideY = 1018,
-    Rotate = 1019,
     RotateAmount = 1020,
     RotateRate = 1021,
     RotateSeed = 1022,
     Degrees = 1023,
-    Zoom = 1024,
     ZoomAmount = 1025,
     ZoomRate = 1026,
     ZoomSeed = 1027,
     ZoomSize = 1028,
-    Rgb = 1029,
     RgbAmount = 1030,
     RgbRate = 1031,
     RgbSeed = 1032,
@@ -52,14 +48,11 @@ pub(crate) enum Id {
     RedShift = 1041,
     GreenShift = 1042,
     BlueShift = 1043,
-    Follow = 1044,
     FollowStrength = 1045,
-    Blur = 1046,
     BlurAmount = 1047,
     BlurRate = 1048,
     BlurSeed = 1049,
     BlurSize = 1050,
-    Exposure = 1051,
     EvAmount = 1052,
     EvRate = 1053,
     EvSeed = 1054,
@@ -101,17 +94,18 @@ pub(crate) enum Id {
     EdgeTopic = 1090,
     EdgeReset = 1091,
     EdgeEnd = 1092,
+    RgbScaleEnd = 1093,
+    RgbShiftEnd = 1094,
 }
 use Id::*;
 
 #[derive(Clone, Copy)]
 enum Kind {
     Menu(&'static [&'static str], &'static [&'static str]),
-    Switch,
     Number(f64, f64, f64, i16),
     Percent(f64, f64, f64, i16),
     Integer(f64, f64, f64),
-    GroupStart,
+    GroupStart { collapsed: bool },
     GroupEnd,
     Reset,
 }
@@ -119,17 +113,13 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Show {
     Always,
-    Manual,
     Animated,
     Wiggle,
     Events,
     Impulses,
-    Enabled(Id),
-    Rate(Id),
-    RgbField(Id),
     Seam,
 }
-use Show::{Always, Animated, Enabled, Events, Impulses, Manual, Rate, RgbField, Seam, Wiggle};
+use Show::{Always, Animated, Events, Impulses, Seam, Wiggle};
 
 #[derive(Clone, Copy)]
 struct Spec {
@@ -141,12 +131,59 @@ struct Spec {
 }
 
 impl Spec {
+    fn valid_range(self) -> (f64, f64) {
+        match self.id {
+            Amount | SlideAmount | RotateAmount | ZoomAmount | RgbAmount | BlurAmount
+            | EvAmount => (0.0, 200.0),
+            Frequency => (0.05, 60.0),
+            Duration => (1.0, 100.0),
+            SlideRate | RotateRate | ZoomRate | RgbRate | BlurRate | EvRate => (0.01, 32.0),
+            Seed | SlideSeed | RotateSeed | ZoomSeed | RgbSeed | BlurSeed | EvSeed => {
+                (-16_000_000.0, 16_000_000.0)
+            }
+            SlideX | SlideY => (-8192.0, 8192.0),
+            Degrees => (-2880.0, 2880.0),
+            SlideSpread => (0.0, 360.0),
+            RotationCenterX | RotationCenterY | ZoomCenterX | ZoomCenterY | RgbCenterX
+            | RgbCenterY => (-200.0, 300.0),
+            ZoomSize | RedScale | GreenScale | BlueScale => (self.kind.limits().0, 1600.0),
+            RedShift | GreenShift | BlueShift => (-4096.0, 4096.0),
+            FollowStrength => (0.0, 400.0),
+            BlurSize => (0.0, 256.0),
+            Ev => (-12.0, 12.0),
+            SeamBlur => (0.0, 512.0),
+            SeamWidth => (1.0, 2048.0),
+            _ => {
+                let (min, max, _) = self.kind.limits();
+                (min, max)
+            }
+        }
+    }
+
+    // グループをリセットしたときは時間変調を止め、効果ごとの値は維持する。
+    fn reset_value(self) -> f64 {
+        if self.id == Mode {
+            5.0
+        } else {
+            self.kind.limits().2
+        }
+    }
+
+    // 新規適用時の暫定値。使用感の調整はここで行い、リセット時の値と分ける。
+    fn initial_value(self) -> f64 {
+        if self.id == Mode {
+            1.0
+        } else {
+            self.reset_value()
+        }
+    }
+
     const fn topic(id: Id, en: &'static str, ja: &'static str) -> Self {
         Self {
             id,
             en,
             ja,
-            kind: Kind::GroupStart,
+            kind: Kind::GroupStart { collapsed: true },
             show: Always,
         }
     }
@@ -167,7 +204,7 @@ impl Spec {
             en: "Reset",
             ja: "リセット",
             kind: Kind::Reset,
-            show: Manual,
+            show: Always,
         }
     }
 }
@@ -180,7 +217,7 @@ const EV_EN: [&str; 3] = ["Both", "Brighten", "Darken"];
 const EV_JA: [&str; 3] = ["明暗両方", "明るく", "暗く"];
 const OCTAVES: [&str; 4] = ["1", "2", "3", "4"];
 const PRESET_EN: [&str; 11] = [
-    "Manual",
+    "Choose a preset",
     "Handheld",
     "Punch",
     "Bass Hit",
@@ -193,7 +230,7 @@ const PRESET_EN: [&str; 11] = [
     "Strobe",
 ];
 const PRESET_JA: [&str; 11] = [
-    "手動",
+    "プリセットを選択",
     "手持ち",
     "パンチ",
     "ベースヒット",
@@ -227,13 +264,13 @@ const SPECS: &[Spec] = &[
         en: "Time Mode",
         ja: "時間モード",
         kind: Kind::Menu(&MODE_EN, &MODE_JA),
-        show: Manual,
+        show: Always,
     },
     Spec {
         id: Frequency,
         en: "Speed (Hz)",
         ja: "速度 (Hz)",
-        kind: Kind::Number(0.5, 8.0, 3.0, 1),
+        kind: Kind::Number(0.5, 8.0, 3.0, 2),
         show: Animated,
     },
     Spec {
@@ -303,390 +340,343 @@ const SPECS: &[Spec] = &[
     Spec::end(TimeEnd),
     Spec::topic(SlideTopic, "Slide", "スライド"),
     Spec {
-        id: Slide,
-        en: "Slide",
-        ja: "スライド",
-        kind: Kind::Switch,
-        show: Manual,
-    },
-    Spec {
         id: SlideAmount,
         en: "Slide Amount",
         ja: "スライドの強さ",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Slide),
+        show: Always,
     },
     Spec {
         id: SlideRate,
         en: "Slide Speed Multiplier",
         ja: "スライドの速度倍率",
         kind: Kind::Number(0.1, 8.0, 1.0, 2),
-        show: Rate(Slide),
+        show: Animated,
     },
     Spec {
         id: SlideSeed,
         en: "Slide Seed Offset",
         ja: "スライドのシード差",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
-        show: Rate(Slide),
+        show: Animated,
     },
     Spec {
         id: SlideX,
         en: "Slide X (px)",
         ja: "水平移動 (px)",
-        kind: Kind::Number(-2048.0, 2048.0, 36.0, 1),
-        show: Enabled(Slide),
+        kind: Kind::Number(-2048.0, 2048.0, 0.0, 1),
+        show: Always,
     },
     Spec {
         id: SlideY,
         en: "Slide Y (px)",
         ja: "垂直移動 (px)",
-        kind: Kind::Number(-2048.0, 2048.0, 22.0, 1),
-        show: Enabled(Slide),
+        kind: Kind::Number(-2048.0, 2048.0, 0.0, 1),
+        show: Always,
     },
     Spec {
         id: SlideDirection,
         en: "Slide Direction (deg)",
         ja: "スライド方向 (度)",
         kind: Kind::Number(-360.0, 360.0, 0.0, 1),
-        show: Enabled(Slide),
+        show: Always,
     },
     Spec {
         id: SlideSpread,
         en: "Slide Angle Spread (deg)",
         ja: "角度分散 (度)",
         kind: Kind::Number(0.0, 180.0, 0.0, 1),
-        show: Rate(Slide),
+        show: Animated,
     },
     Spec::reset(SlideReset),
     Spec::end(SlideEnd),
     Spec::topic(RotationTopic, "Rotation", "回転"),
     Spec {
-        id: Rotate,
-        en: "Rotation",
-        ja: "回転",
-        kind: Kind::Switch,
-        show: Manual,
-    },
-    Spec {
         id: RotateAmount,
         en: "Rotation Amount",
         ja: "回転の強さ",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Rotate),
+        show: Always,
     },
     Spec {
         id: RotateRate,
         en: "Rotation Speed Multiplier",
         ja: "回転の速度倍率",
         kind: Kind::Number(0.1, 8.0, 1.0, 2),
-        show: Rate(Rotate),
+        show: Animated,
     },
     Spec {
         id: RotateSeed,
         en: "Rotation Seed Offset",
         ja: "回転のシード差",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
-        show: Rate(Rotate),
+        show: Animated,
     },
     Spec {
         id: Degrees,
         en: "Rotation (deg)",
         ja: "回転角度 (度)",
-        kind: Kind::Number(-360.0, 360.0, 6.0, 1),
-        show: Enabled(Rotate),
+        kind: Kind::Number(-360.0, 360.0, 0.0, 1),
+        show: Always,
     },
     Spec {
         id: RotationCenterX,
         en: "Rotation Center X",
         ja: "回転の中心 X",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
-        show: Enabled(Rotate),
+        show: Always,
     },
     Spec {
         id: RotationCenterY,
         en: "Rotation Center Y",
         ja: "回転の中心 Y",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
-        show: Enabled(Rotate),
+        show: Always,
     },
     Spec::reset(RotationReset),
     Spec::end(RotationEnd),
     Spec::topic(ScaleTopic, "Scale", "拡縮"),
     Spec {
-        id: Zoom,
-        en: "Scale",
-        ja: "拡縮",
-        kind: Kind::Switch,
-        show: Manual,
-    },
-    Spec {
         id: ZoomAmount,
         en: "Scale Amount",
         ja: "拡縮の強さ",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Zoom),
+        show: Always,
     },
     Spec {
         id: ZoomRate,
         en: "Scale Speed Multiplier",
         ja: "拡縮の速度倍率",
         kind: Kind::Number(0.1, 8.0, 1.0, 2),
-        show: Rate(Zoom),
+        show: Animated,
     },
     Spec {
         id: ZoomSeed,
         en: "Scale Seed Offset",
         ja: "拡縮のシード差",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
-        show: Rate(Zoom),
+        show: Animated,
     },
     Spec {
         id: ZoomSize,
         en: "Scale Increase",
         ja: "拡大率",
-        kind: Kind::Percent(0.0, 400.0, 15.0, 1),
-        show: Enabled(Zoom),
+        kind: Kind::Percent(0.0, 400.0, 0.0, 1),
+        show: Always,
     },
     Spec {
         id: ZoomShrink,
         en: "Scale Decrease",
         ja: "縮小率",
         kind: Kind::Percent(0.0, 99.0, 0.0, 1),
-        show: Enabled(Zoom),
+        show: Always,
     },
     Spec {
         id: ZoomCenterX,
         en: "Scale Center X",
         ja: "拡縮の中心 X",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
-        show: Enabled(Zoom),
+        show: Always,
     },
     Spec {
         id: ZoomCenterY,
         en: "Scale Center Y",
         ja: "拡縮の中心 Y",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
-        show: Enabled(Zoom),
+        show: Always,
     },
     Spec::reset(ScaleReset),
     Spec::end(ScaleEnd),
     Spec::topic(RgbTopic, "Chromatic Aberration", "色収差"),
     Spec {
-        id: Rgb,
-        en: "Chromatic Aberration",
-        ja: "色収差",
-        kind: Kind::Switch,
-        show: Manual,
-    },
-    Spec {
         id: RgbAmount,
         en: "Aberration Amount",
         ja: "色収差の強さ",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Rgb),
+        show: Always,
     },
     Spec {
         id: RgbRate,
         en: "Aberration Speed Multiplier",
         ja: "色収差の速度倍率",
         kind: Kind::Number(0.1, 8.0, 1.0, 2),
-        show: Rate(Rgb),
+        show: Animated,
     },
     Spec {
         id: RgbSeed,
         en: "Aberration Seed Offset",
         ja: "色収差のシード差",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
-        show: Rate(Rgb),
+        show: Animated,
     },
     Spec {
         id: RgbScale,
         en: "Scale RGB",
         ja: "RGB 別拡縮",
-        kind: Kind::Switch,
-        show: Enabled(Rgb),
+        kind: Kind::GroupStart { collapsed: false },
+        show: Always,
     },
     Spec {
         id: RgbCenterX,
         en: "RGB Scale Center X",
         ja: "RGB 拡縮の中心 X",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
-        show: RgbField(RgbScale),
+        show: Always,
     },
     Spec {
         id: RgbCenterY,
         en: "RGB Scale Center Y",
         ja: "RGB 拡縮の中心 Y",
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
-        show: RgbField(RgbScale),
+        show: Always,
     },
     Spec {
         id: RedScale,
         en: "Red Scale",
         ja: "赤の倍率",
-        kind: Kind::Percent(1.0, 400.0, 103.0, 1),
-        show: RgbField(RgbScale),
+        kind: Kind::Percent(1.0, 400.0, 100.0, 1),
+        show: Always,
     },
     Spec {
         id: GreenScale,
         en: "Green Scale",
         ja: "緑の倍率",
         kind: Kind::Percent(1.0, 400.0, 100.0, 1),
-        show: RgbField(RgbScale),
+        show: Always,
     },
     Spec {
         id: BlueScale,
         en: "Blue Scale",
         ja: "青の倍率",
-        kind: Kind::Percent(1.0, 400.0, 97.0, 1),
-        show: RgbField(RgbScale),
+        kind: Kind::Percent(1.0, 400.0, 100.0, 1),
+        show: Always,
     },
+    Spec::end(RgbScaleEnd),
     Spec {
         id: RgbShift,
         en: "Shift RGB",
         ja: "RGB 別移動",
-        kind: Kind::Switch,
-        show: Enabled(Rgb),
+        kind: Kind::GroupStart { collapsed: false },
+        show: Always,
     },
     Spec {
         id: ShiftAngle,
         en: "Shift Angle (deg)",
         ja: "移動方向 (度)",
         kind: Kind::Number(-360.0, 360.0, 0.0, 1),
-        show: RgbField(RgbShift),
+        show: Always,
     },
     Spec {
         id: RedShift,
         en: "Red Shift (px)",
         ja: "赤の移動量 (px)",
-        kind: Kind::Number(-512.0, 512.0, -8.0, 1),
-        show: RgbField(RgbShift),
+        kind: Kind::Number(-512.0, 512.0, 0.0, 1),
+        show: Always,
     },
     Spec {
         id: GreenShift,
         en: "Green Shift (px)",
         ja: "緑の移動量 (px)",
         kind: Kind::Number(-512.0, 512.0, 0.0, 1),
-        show: RgbField(RgbShift),
+        show: Always,
     },
     Spec {
         id: BlueShift,
         en: "Blue Shift (px)",
         ja: "青の移動量 (px)",
-        kind: Kind::Number(-512.0, 512.0, 8.0, 1),
-        show: RgbField(RgbShift),
+        kind: Kind::Number(-512.0, 512.0, 0.0, 1),
+        show: Always,
     },
-    Spec {
-        id: Follow,
-        en: "Follow Slide",
-        ja: "スライドに追従",
-        kind: Kind::Switch,
-        show: Enabled(Rgb),
-    },
+    Spec::end(RgbShiftEnd),
     Spec {
         id: FollowStrength,
-        en: "Follow Strength",
-        ja: "追従の強さ",
-        kind: Kind::Percent(0.0, 100.0, 50.0, 1),
-        show: RgbField(Follow),
+        en: "Follow Slide",
+        ja: "スライドに追従",
+        kind: Kind::Percent(0.0, 100.0, 0.0, 1),
+        show: Always,
     },
     Spec::reset(RgbReset),
     Spec::end(RgbEnd),
     Spec::topic(BlurTopic, "Blur", "ぼかし"),
     Spec {
-        id: Blur,
-        en: "Blur",
-        ja: "ぼかし",
-        kind: Kind::Switch,
-        show: Manual,
-    },
-    Spec {
         id: BlurAmount,
         en: "Blur Amount",
         ja: "ぼかしの強さ",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Blur),
+        show: Always,
     },
     Spec {
         id: BlurRate,
         en: "Blur Speed Multiplier",
         ja: "ぼかしの速度倍率",
         kind: Kind::Number(0.1, 8.0, 1.0, 2),
-        show: Rate(Blur),
+        show: Animated,
     },
     Spec {
         id: BlurSeed,
         en: "Blur Seed Offset",
         ja: "ぼかしのシード差",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
-        show: Rate(Blur),
+        show: Animated,
     },
     Spec {
         id: BlurSize,
         en: "Blur Radius (px)",
         ja: "ぼかし半径 (px)",
-        kind: Kind::Number(0.0, 128.0, 6.0, 1),
-        show: Enabled(Blur),
+        kind: Kind::Number(0.0, 128.0, 0.0, 1),
+        show: Always,
     },
     Spec {
         id: BlurDirection,
         en: "Blur Direction (deg)",
         ja: "ぼかし方向 (度)",
         kind: Kind::Number(-360.0, 360.0, 0.0, 1),
-        show: Enabled(Blur),
+        show: Always,
     },
     Spec {
         id: BlurAspect,
         en: "Blur Aspect Ratio",
         ja: "ぼかしの縦横比",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Blur),
+        show: Always,
     },
     Spec::reset(BlurReset),
     Spec::end(BlurEnd),
     Spec::topic(ExposureTopic, "Exposure", "露出"),
     Spec {
-        id: Exposure,
-        en: "Exposure",
-        ja: "露出",
-        kind: Kind::Switch,
-        show: Manual,
-    },
-    Spec {
         id: EvAmount,
         en: "Exposure Amount",
         ja: "露出の強さ",
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
-        show: Enabled(Exposure),
+        show: Always,
     },
     Spec {
         id: EvRate,
         en: "Exposure Speed Multiplier",
         ja: "露出の速度倍率",
         kind: Kind::Number(0.1, 8.0, 1.0, 2),
-        show: Rate(Exposure),
+        show: Animated,
     },
     Spec {
         id: EvSeed,
         en: "Exposure Seed Offset",
         ja: "露出のシード差",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
-        show: Rate(Exposure),
+        show: Animated,
     },
     Spec {
         id: Ev,
         en: "Exposure (EV)",
         ja: "露出 (EV)",
-        kind: Kind::Number(-5.0, 5.0, 0.5, 2),
-        show: Enabled(Exposure),
+        kind: Kind::Number(-5.0, 5.0, 0.0, 2),
+        show: Always,
     },
     Spec {
         id: EvDirection,
         en: "Exposure Direction",
         ja: "明暗方向",
         kind: Kind::Menu(&EV_EN, &EV_JA),
-        show: Enabled(Exposure),
+        show: Always,
     },
     Spec::reset(ExposureReset),
     Spec::end(ExposureEnd),
@@ -696,7 +686,7 @@ const SPECS: &[Spec] = &[
         en: "Outside Frame",
         ja: "画面外の処理",
         kind: Kind::Menu(&EDGE_EN, &EDGE_JA),
-        show: Manual,
+        show: Always,
     },
     Spec {
         id: SeamBlur,
@@ -720,11 +710,10 @@ impl Kind {
     fn limits(self) -> (f64, f64, f64) {
         match self {
             Kind::Menu(en, _) => (1.0, en.len() as f64, if en == OCTAVES { 2.0 } else { 1.0 }),
-            Kind::Switch => (0.0, 1.0, 0.0),
             Kind::Number(min, max, default, _)
             | Kind::Percent(min, max, default, _)
             | Kind::Integer(min, max, default) => (min, max, default),
-            Kind::GroupStart | Kind::GroupEnd | Kind::Reset => (0.0, 0.0, 0.0),
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset => (0.0, 0.0, 0.0),
         }
     }
 }
@@ -737,7 +726,7 @@ impl Id {
             .expect("登録済みのパラメーター")
     }
 
-    #[cfg(all(windows, feature = "cuda"))]
+    #[cfg(any(test, all(windows, feature = "cuda")))]
     pub(crate) fn parameter_index(self) -> usize {
         SPECS
             .iter()
@@ -777,19 +766,21 @@ pub(crate) fn register(
     };
     for (index, spec) in SPECS.iter().enumerate() {
         let localized = localized.as_ref().map(|strings| &strings[index]);
-        let (min, max, default) = spec.kind.limits();
+        let (slider_min, slider_max, _) = spec.kind.limits();
+        let (min, max) = spec.valid_range();
+        let default = spec.initial_value();
         let mut flags = match spec.kind {
-            Kind::Menu(..) | Kind::Switch | Kind::Reset => {
+            Kind::Menu(..) | Kind::Reset => {
                 ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY
             }
-            Kind::GroupStart => ae::ParamFlag::START_COLLAPSED,
+            Kind::GroupStart { collapsed: true } => ae::ParamFlag::START_COLLAPSED,
             _ => ae::ParamFlag::empty(),
         };
         if !matches!(spec.show, Always) {
             flags |= ae::ParamFlag::SKIP_REVEAL_WHEN_UNHIDDEN;
         }
         let invisible = !shown(spec.show, |id| {
-            Ok::<_, ae::Error>(id.spec().kind.limits().2)
+            Ok::<_, ae::Error>(id.spec().initial_value())
         })?;
         let add = |param: &mut ae::ParamDef| {
             if let Some((name, _)) = localized {
@@ -805,8 +796,8 @@ pub(crate) fn register(
             -1
         };
         match spec.kind {
-            Kind::GroupStart | Kind::GroupEnd => {
-                let group_type = if matches!(spec.kind, Kind::GroupStart) {
+            Kind::GroupStart { .. } | Kind::GroupEnd => {
+                let group_type = if matches!(spec.kind, Kind::GroupStart { .. }) {
                     ae::ParamType::GroupStart
                 } else {
                     ae::ParamType::GroupEnd
@@ -846,17 +837,10 @@ pub(crate) fn register(
                     add(param)
                 })?;
             }
-            Kind::Switch => {
-                let def = ae::CheckBoxDef::setup(|toggle| {
-                    toggle.set_default(false);
-                    toggle.set_value(false);
-                });
-                params.add_customized(spec.id, spec.en, def, add)?;
-            }
             Kind::Integer(..) => {
                 let def = ae::SliderDef::setup(|slider| {
-                    slider.set_slider_min(min as i32);
-                    slider.set_slider_max(max as i32);
+                    slider.set_slider_min(slider_min as i32);
+                    slider.set_slider_max(slider_max as i32);
                     slider.set_valid_min(min as i32);
                     slider.set_valid_max(max as i32);
                     slider.set_default(default as i32);
@@ -866,8 +850,8 @@ pub(crate) fn register(
             }
             Kind::Number(.., precision) | Kind::Percent(.., precision) => {
                 let def = ae::FloatSliderDef::setup(|slider| {
-                    slider.set_slider_min(min as f32);
-                    slider.set_slider_max(max as f32);
+                    slider.set_slider_min(slider_min as f32);
+                    slider.set_slider_max(slider_max as f32);
                     slider.set_valid_min(min as f32);
                     slider.set_valid_max(max as f32);
                     slider.set_default(default);
@@ -903,20 +887,22 @@ pub(crate) fn ae_value_at(
 fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
     let value = match id.spec().kind {
         Kind::Menu(..) => f64::from(param.as_popup()?.value()),
-        Kind::Switch => f64::from(u8::from(param.as_checkbox()?.value())),
         Kind::Integer(..) => f64::from(param.as_slider()?.value()),
         Kind::Number(..) | Kind::Percent(..) => param.as_float_slider()?.value(),
-        Kind::GroupStart | Kind::GroupEnd | Kind::Reset => return Err(ae::Error::InvalidParms),
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset => {
+            return Err(ae::Error::InvalidParms);
+        }
     };
     Ok(checked(id, value))
 }
 
 fn checked(id: Id, raw: f64) -> f64 {
-    let (min, max, default) = id.spec().kind.limits();
+    let spec = id.spec();
+    let (min, max) = spec.valid_range();
     if raw.is_finite() {
         raw.clamp(min, max)
     } else {
-        default
+        spec.initial_value()
     }
 }
 
@@ -935,68 +921,51 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
     let percent = |id| v(id).map(|value| value as f32 / 100.0);
     let integer = |id| v(id).map(|value| value as i32);
     let f = |id| v(id).map(|value| value as f32);
-    let active = |id| v(id).map(|value| value != 0.0);
     let amount = percent(Amount)?;
-    if let Some(preset) = preset(integer(Preset)?, amount) {
-        return Ok(preset);
-    }
-    let op = |enable, level, rate, seed| operator(&v, [enable, level, rate, seed]);
     let rgb = SpatialRgb {
-        scale: if active(RgbScale)? {
-            Some((
-                [
-                    percent(RedScale)?,
-                    percent(GreenScale)?,
-                    percent(BlueScale)?,
-                ],
-                [percent(RgbCenterX)?, percent(RgbCenterY)?],
-            ))
-        } else {
-            None
-        },
-        shift: if active(RgbShift)? {
-            Some((
-                [f(RedShift)?, f(GreenShift)?, f(BlueShift)?],
-                f(ShiftAngle)?,
-            ))
-        } else {
-            None
-        },
-        follow: if active(Follow)? {
-            Some(percent(FollowStrength)?)
-        } else {
-            None
-        },
+        scale: [
+            percent(RedScale)?,
+            percent(GreenScale)?,
+            percent(BlueScale)?,
+        ],
+        center: [percent(RgbCenterX)?, percent(RgbCenterY)?],
+        shift: [f(RedShift)?, f(GreenShift)?, f(BlueShift)?],
+        direction: f(ShiftAngle)?,
+        follow: percent(FollowStrength)?,
     };
     Ok(Settings {
         motion: motion(&v, amount)?,
         slide: slide(&v)?,
-        rotation: with_value(
-            op(Rotate, RotateAmount, RotateRate, RotateSeed)?,
+        rotation: operator(
+            &v,
+            [RotateAmount, RotateRate, RotateSeed],
             Rotation {
                 degrees: f(Degrees)?,
                 center: [percent(RotationCenterX)?, percent(RotationCenterY)?],
             },
-        ),
-        scale: with_value(
-            op(Zoom, ZoomAmount, ZoomRate, ZoomSeed)?,
+        )?,
+        scale: operator(
+            &v,
+            [ZoomAmount, ZoomRate, ZoomSeed],
             Scale {
                 grow: percent(ZoomSize)?,
                 shrink: percent(ZoomShrink)?,
                 center: [percent(ZoomCenterX)?, percent(ZoomCenterY)?],
             },
-        ),
-        rgb: with_value(op(Rgb, RgbAmount, RgbRate, RgbSeed)?, rgb),
-        blur: with_value(
-            op(Blur, BlurAmount, BlurRate, BlurSeed)?,
+        )?,
+        rgb: operator(&v, [RgbAmount, RgbRate, RgbSeed], rgb)?,
+        blur: operator(
+            &v,
+            [BlurAmount, BlurRate, BlurSeed],
             BlurShape {
                 radius: f(BlurSize)?,
                 direction: f(BlurDirection)?,
                 aspect: percent(BlurAspect)?,
             },
-        ),
-        exposure: with_value(
-            op(Exposure, EvAmount, EvRate, EvSeed)?,
+        )?,
+        exposure: operator(
+            &v,
+            [EvAmount, EvRate, EvSeed],
             ExposureGain {
                 ev: f(Ev)?,
                 direction: match integer(EvDirection)? {
@@ -1005,7 +974,7 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
                     _ => ExposureDirection::Both,
                 },
             },
-        ),
+        )?,
         edge: match integer(Edge)? {
             2 => Edge::Repeat,
             3 => Edge::Clamp,
@@ -1022,7 +991,6 @@ pub(crate) fn read_slide_sample<E>(
     v: impl Fn(Id) -> Result<f64, E>,
 ) -> Result<SlideSample, E> {
     let amount = v(Amount)? as f32 / 100.0;
-    // スライド追従を有効にできるのは手動設定のときだけ。
     Ok(SlideSample {
         seconds,
         motion: motion(&v, amount)?,
@@ -1033,12 +1001,6 @@ pub(crate) fn read_slide_sample<E>(
 pub(crate) fn follow_sample_ticks(center: i64, scale: u64) -> [i64; 2] {
     let offset = (scale as f64 * FOLLOW_SAMPLE_SECONDS).round().max(1.0) as i64;
     [center.saturating_sub(offset), center.saturating_add(offset)]
-}
-
-fn preset(selection: i32, amount: f32) -> Option<Settings> {
-    let mut preset = Settings::preset(usize::try_from(selection - 2).ok()?)?;
-    preset.motion.amount = amount;
-    Some(preset)
 }
 
 fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E> {
@@ -1060,69 +1022,28 @@ fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E
 }
 
 fn slide<E>(v: &impl Fn(Id) -> Result<f64, E>) -> Result<Operator<Translation>, E> {
-    Ok(with_value(
-        operator(v, [Slide, SlideAmount, SlideRate, SlideSeed])?,
+    operator(
+        v,
+        [SlideAmount, SlideRate, SlideSeed],
         Translation {
             pixels: [v(SlideX)? as f32, v(SlideY)? as f32],
             direction: v(SlideDirection)? as f32,
             spread: v(SlideSpread)? as f32,
         },
-    ))
+    )
 }
 
-fn operator<E>(
+fn operator<T, E>(
     v: &impl Fn(Id) -> Result<f64, E>,
-    [enable, level, rate, seed]: [Id; 4],
-) -> Result<Operator<()>, E> {
+    [level, rate, seed]: [Id; 3],
+    value: T,
+) -> Result<Operator<T>, E> {
     Ok(Operator {
-        enabled: v(enable)? != 0.0,
         amount: v(level)? as f32 / 100.0,
         rate: v(rate)? as f32,
         seed_offset: v(seed)? as i32,
-        value: (),
-    })
-}
-
-#[cfg(all(test, windows, feature = "cuda"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn premiere_gpu_uses_the_host_popup_selection_for_the_drawn_frame() {
-        let settings = read(|id| {
-            let value = match id {
-                Preset => premiere_gpu_value(id, 0.0),
-                Mode => premiere_gpu_value(id, 4.0),
-                Edge => premiere_gpu_value(id, 3.0),
-                Slide => premiere_gpu_value(id, 1.0),
-                SlideX => premiere_gpu_value(id, 0.0),
-                SlideY => premiere_gpu_value(id, 2.0),
-                _ => id.spec().kind.limits().2,
-            };
-            Ok::<_, std::convert::Infallible>(value)
-        })
-        .unwrap();
-        let bounds = kinejolt_core::Rect {
-            left: 0,
-            top: 0,
-            right: 4,
-            bottom: 4,
-        };
-        let frame = settings.prepare(1.0, bounds, [1.0; 2]);
-        let source = |_, y| [y as f32, 0.0, 0.0, 1.0];
-        assert_eq!(frame.pixel(1, 1, source), [0.0; 4]);
-        assert_eq!(frame.pixel(1, 3, source), [1.0, 0.0, 0.0, 1.0]);
-    }
-}
-
-fn with_value<T>(op: Operator<()>, value: T) -> Operator<T> {
-    Operator {
-        enabled: op.enabled,
-        amount: op.amount,
-        rate: op.rate,
-        seed_offset: op.seed_offset,
         value,
-    }
+    })
 }
 
 fn mode(value: i32) -> Mode {
@@ -1139,20 +1060,16 @@ fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
     if matches!(show, Always) {
         return Ok(true);
     }
-    if v(Preset)? != 1.0 {
-        return Ok(false);
+    if matches!(show, Seam) {
+        return Ok(v(Edge)? <= 2.0);
     }
     let mode = mode(v(Mode)? as i32);
     Ok(match show {
-        Always | Manual => true,
         Animated => mode != Mode::Static,
         Wiggle => mode == Mode::Wiggle,
         Events => matches!(mode, Mode::Burst | Mode::Hold | Mode::Spike),
         Impulses => matches!(mode, Mode::Burst | Mode::Spike),
-        Enabled(switch) => v(switch)? != 0.0,
-        Rate(switch) => mode != Mode::Static && v(switch)? != 0.0,
-        RgbField(switch) => v(Rgb)? != 0.0 && v(switch)? != 0.0,
-        Seam => v(Edge)? <= 2.0,
+        Always | Seam => unreachable!(),
     })
 }
 
@@ -1164,101 +1081,169 @@ fn reset_fields(parameter_index: usize) -> Option<&'static [Spec]> {
     let before = &SPECS[..index];
     let start = before
         .iter()
-        .rposition(|spec| matches!(spec.kind, Kind::GroupStart))?;
+        .rposition(|spec| matches!(spec.kind, Kind::GroupStart { collapsed: true }))?;
     Some(&before[start + 1..])
 }
 
-#[cfg(test)]
-#[test]
-fn slide_reset_updates_only_the_current_values_in_its_group() {
-    use std::collections::HashMap;
-
-    let mut raw = vec![unsafe { std::mem::zeroed::<ae::sys::PF_ParamDef>() }; SPECS.len() + 1];
-    let mut map = HashMap::new();
-    let mut reset_index = 0;
-    for (i, spec) in SPECS.iter().enumerate() {
-        let index = i + 1;
-        if spec.id == SlideReset {
-            reset_index = index;
-        }
-        let type_ = match spec.kind {
-            Kind::Menu(..) => {
-                raw[index].u.pd.value = 1;
-                ae::ParamType::PopUp
-            }
-            Kind::Switch => {
-                raw[index].u.bd.value = 1;
-                ae::ParamType::CheckBox
-            }
-            Kind::Integer(..) => {
-                raw[index].u.sd.value = 42;
-                ae::ParamType::Slider
-            }
-            Kind::Number(..) | Kind::Percent(..) => {
-                raw[index].u.fs_d.value = 42.0;
-                ae::ParamType::FloatSlider
-            }
-            _ => continue,
-        };
-        raw[index].param_type = type_.into();
-        map.insert(spec.id, ae::ParamMapInfo { index, type_ });
-    }
-    let ptrs: Vec<_> = raw.iter_mut().map(std::ptr::from_mut).collect();
-    let input = unsafe { std::mem::zeroed::<ae::sys::PF_InData>() };
-    let mut params = ae::Parameters::with_params(&input, &ptrs, Some(&map), ptrs.len());
-    reset(&mut params, reset_index).unwrap();
-
-    for (id, default) in [
-        (Slide, 0.0),
-        (SlideAmount, 100.0),
-        (SlideRate, 1.0),
-        (SlideSeed, 0.0),
-        (SlideX, 36.0),
-        (SlideY, 22.0),
-        (SlideDirection, 0.0),
-        (SlideSpread, 0.0),
-    ] {
-        assert_eq!(ae_value(&params, id).unwrap(), default);
-        let flags = unsafe { params.get(id).unwrap().as_ref().uu.change_flags };
-        assert_eq!(flags, ae::ChangeFlag::CHANGED_VALUE.bits());
-    }
-    for (id, value) in [(Preset, 1.0), (Amount, 42.0), (Degrees, 42.0)] {
-        assert_eq!(ae_value(&params, id).unwrap(), value);
-        let flags = unsafe { params.get(id).unwrap().as_ref().uu.change_flags };
-        assert_eq!(flags, 0);
-    }
+// 選択肢はパラメーターと同じ単位で記述する。省略した項目は中立値に戻す。
+fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
+    Some(match selection {
+        2 => &[
+            (Mode, 1.0),
+            (Frequency, 1.7),
+            (Randomness, 55.0),
+            (Sync, 65.0),
+            (SlideX, 12.0),
+            (SlideY, 8.0),
+            (Degrees, 1.2),
+        ],
+        3 => &[
+            (Mode, 2.0),
+            (Frequency, 2.2),
+            (Duration, 38.0),
+            (Attack, 6.0),
+            (Decay, 86.0),
+            (Randomness, 28.0),
+            (Minimum, 65.0),
+            (Sync, 100.0),
+            (SlideX, 28.0),
+            (SlideY, 16.0),
+            (Degrees, 5.0),
+            (ZoomSize, 22.0),
+            (ZoomShrink, 4.0),
+            (BlurSize, 7.0),
+            (BlurAspect, 65.0),
+        ],
+        4 => &[
+            (Mode, 4.0),
+            (Frequency, 1.8),
+            (Duration, 66.0),
+            (Attack, 0.0),
+            (Decay, 72.0),
+            (Randomness, 24.0),
+            (Minimum, 70.0),
+            (Sync, 100.0),
+            (ZoomSize, 42.0),
+            (RedScale, 107.0),
+            (BlueScale, 94.0),
+        ],
+        5 => &[
+            (Mode, 3.0),
+            (Frequency, 7.5),
+            (Duration, 28.0),
+            (Probability, 70.0),
+            (Minimum, 75.0),
+            (Sync, 100.0),
+            (SlideX, 10.0),
+            (SlideY, 4.0),
+            (RedShift, -23.0),
+            (BlueShift, 23.0),
+        ],
+        6 => &[
+            (Mode, 3.0),
+            (Frequency, 12.0),
+            (Duration, 100.0),
+            (Sync, 100.0),
+            (SlideX, 1.5),
+            (SlideY, 3.5),
+            (Degrees, 0.4),
+        ],
+        7 => &[
+            (Mode, 1.0),
+            (Frequency, 9.5),
+            (Octaves, 3.0),
+            (Randomness, 50.0),
+            (Minimum, 30.0),
+            (Sync, 65.0),
+            (SlideX, 65.0),
+            (SlideY, 42.0),
+            (Degrees, 8.0),
+        ],
+        8 => &[
+            (Mode, 1.0),
+            (Frequency, 14.0),
+            (SlideX, 1.8),
+            (SlideY, 1.2),
+            (Degrees, 0.2),
+        ],
+        9 => &[(RedScale, 101.2), (BlueScale, 98.8)],
+        10 => &[
+            (Mode, 1.0),
+            (Frequency, 0.32),
+            (Octaves, 1.0),
+            (Randomness, 45.0),
+            (Minimum, 40.0),
+            (Sync, 100.0),
+            (ZoomSize, 14.0),
+            (ZoomShrink, 8.0),
+            (BlurSize, 11.0),
+        ],
+        11 => &[
+            (Mode, 4.0),
+            (Frequency, 6.0),
+            (Duration, 60.0),
+            (Probability, 65.0),
+            (Attack, 0.0),
+            (Decay, 50.0),
+            (Randomness, 35.0),
+            (Minimum, 75.0),
+            (Ev, 1.6),
+        ],
+        _ => return None,
+    })
 }
 
-pub(crate) fn reset(
+fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Result<(), ae::Error> {
+    if matches!(
+        spec.kind,
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset
+    ) {
+        return Ok(());
+    }
+    let mut param = params.get_mut(spec.id)?;
+    if ae_param_value(&param, spec.id)? == value {
+        return Ok(());
+    }
+    // 型ごとの setter が、現在時刻の値を反映する CHANGED_VALUE を設定する。
+    match spec.kind {
+        Kind::Menu(..) => {
+            param.as_popup_mut()?.set_value(value as i32);
+        }
+        Kind::Integer(..) => {
+            param.as_slider_mut()?.set_value(value as i32);
+        }
+        Kind::Number(..) | Kind::Percent(..) => {
+            param.as_float_slider_mut()?.set_value(value);
+        }
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(crate) fn parameter_changed(
     params: &mut ae::Parameters<Id>,
     parameter_index: usize,
 ) -> Result<(), ae::Error> {
-    let Some(fields) = reset_fields(parameter_index) else {
-        return Ok(());
-    };
-    if ae_value(params, Preset)? != 1.0 {
-        return Ok(());
-    }
-    for spec in fields {
-        let mut param = params.get_mut(spec.id)?;
-        let (_, _, default) = spec.kind.limits();
-        match spec.kind {
-            Kind::Menu(..) => {
-                param.as_popup_mut()?.set_value(default as i32);
+    if params.index(Preset) == Some(parameter_index) {
+        let selection = ae_value(params, Preset)? as i32;
+        if let Some(values) = preset_values(selection) {
+            for &spec in SPECS
+                .iter()
+                .filter(|spec| !matches!(spec.id, Preset | Amount))
+            {
+                let value = values
+                    .iter()
+                    .find(|(id, _)| *id == spec.id)
+                    .map_or_else(|| spec.reset_value(), |(_, value)| *value);
+                write_value(params, spec, value)?;
             }
-            Kind::Switch => {
-                param.as_checkbox_mut()?.set_value(default != 0.0);
-            }
-            Kind::Integer(..) => {
-                param.as_slider_mut()?.set_value(default as i32);
-            }
-            Kind::Number(..) | Kind::Percent(..) => {
-                param.as_float_slider_mut()?.set_value(default);
-            }
-            Kind::GroupStart | Kind::GroupEnd | Kind::Reset => unreachable!(),
+            // メニューを選択待ちへ戻す。同じプリセットを繰り返し適用できる。
+            write_value(params, *Preset.spec(), Preset.spec().initial_value())?;
         }
-        // ホストに現在時刻の値だけを反映させ、他時刻のキーや式には触れない。
-        param.set_value_changed();
+    } else if let Some(fields) = reset_fields(parameter_index) {
+        for &spec in fields {
+            write_value(params, spec, spec.reset_value())?;
+        }
     }
     Ok(())
 }
@@ -1307,4 +1292,260 @@ pub(crate) fn visibility(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinejolt_core::Rect;
+
+    const BOUNDS: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    fn with_params(test: impl FnOnce(&mut ae::Parameters<Id>)) {
+        let mut raw = vec![unsafe { std::mem::zeroed::<ae::sys::PF_ParamDef>() }; SPECS.len() + 1];
+        let mut map = std::collections::HashMap::new();
+        for (i, spec) in SPECS.iter().enumerate() {
+            let index = i + 1;
+            let default = spec.initial_value();
+            let type_ = match spec.kind {
+                Kind::Menu(..) => {
+                    raw[index].u.pd.value = default as i32;
+                    ae::ParamType::PopUp
+                }
+                Kind::Integer(..) => {
+                    raw[index].u.sd.value = default as i32;
+                    ae::ParamType::Slider
+                }
+                Kind::Number(..) | Kind::Percent(..) => {
+                    raw[index].u.fs_d.value = default;
+                    ae::ParamType::FloatSlider
+                }
+                _ => continue,
+            };
+            raw[index].param_type = type_.into();
+            map.insert(spec.id, ae::ParamMapInfo { index, type_ });
+        }
+        let ptrs: Vec<_> = raw.iter_mut().map(std::ptr::from_mut).collect();
+        let input = unsafe { std::mem::zeroed::<ae::sys::PF_InData>() };
+        let mut params = ae::Parameters::with_params(&input, &ptrs, Some(&map), ptrs.len());
+        test(&mut params);
+    }
+
+    fn select_preset(params: &mut ae::Parameters<Id>, selection: i32) {
+        params
+            .get_mut(Preset)
+            .unwrap()
+            .as_popup_mut()
+            .unwrap()
+            .set_value(selection);
+        parameter_changed(params, Preset.parameter_index()).unwrap();
+    }
+
+    fn set_float(params: &mut ae::Parameters<Id>, id: Id, value: f64) {
+        // ホストに現在値が既に設定された状態を作る。プラグインの変更フラグは立てない。
+        params.get_mut(id).unwrap().as_mut().u.fs_d.value = value;
+    }
+
+    fn read_params(params: &ae::Parameters<Id>) -> Settings {
+        read(|id| ae_value(params, id)).unwrap()
+    }
+
+    #[test]
+    fn preset_writes_editable_values_preserves_global_amount_and_can_be_reapplied() {
+        with_params(|params| {
+            set_float(params, Amount, 42.0);
+            set_float(params, Ev, 3.0);
+            select_preset(params, 5);
+            assert_eq!(ae_value(params, Preset).unwrap(), 1.0);
+            assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
+            assert_eq!(ae_value(params, Ev).unwrap(), 0.0);
+            assert!(ae_value(params, RedShift).unwrap() < 0.0);
+            assert!(ae_value(params, BlueShift).unwrap() > 0.0);
+            let flags = unsafe { params.get(RedShift).unwrap().as_ref().uu.change_flags };
+            assert_eq!(flags, ae::ChangeFlag::CHANGED_VALUE.bits());
+            let flags = unsafe { params.get(Amount).unwrap().as_ref().uu.change_flags };
+            assert_eq!(flags, 0);
+            let settings = read_params(params);
+            assert!((0..120).any(|frame| {
+                settings
+                    .prepare(f64::from(frame) / 60.0, BOUNDS, [1.0; 2])
+                    .rgb_offset_x
+                    != [0.0; 3]
+            }));
+
+            set_float(params, SlideX, 0.0);
+            set_float(params, SlideY, 0.0);
+            set_float(params, RedShift, 0.0);
+            set_float(params, BlueShift, 0.0);
+            let edited = read_params(params);
+            assert!((0..120).all(|frame| {
+                edited
+                    .prepare(f64::from(frame) / 60.0, BOUNDS, [1.0; 2])
+                    .identity()
+            }));
+            select_preset(params, 5);
+            assert!(ae_value(params, BlueShift).unwrap() > 0.0);
+        });
+    }
+
+    #[test]
+    fn group_reset_stops_time_variation_and_neutralizes_only_the_requested_effect() {
+        with_params(|params| {
+            set_float(params, SlideX, 20.0);
+            set_float(params, SlideY, 35.0);
+            set_float(params, Amount, 42.0);
+            set_float(params, Degrees, 42.0);
+            assert_eq!(read_params(params).motion.mode, Mode::Wiggle);
+            parameter_changed(params, TimeReset.parameter_index()).unwrap();
+            let still = read_params(params);
+            assert_eq!(still.motion.mode, Mode::Static);
+            assert_eq!(still.slide.value.pixels, [20.0, 35.0]);
+            assert_eq!(still.rotation.value.degrees, 42.0);
+            let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
+            assert_eq!(flags, 0);
+            parameter_changed(params, SlideReset.parameter_index()).unwrap();
+            let after = read_params(params);
+            assert_eq!(after.slide.value.pixels, [0.0; 2]);
+            assert_eq!(after.rotation.value.degrees, 42.0);
+            assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
+            let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
+            assert_eq!(flags, ae::ChangeFlag::CHANGED_VALUE.bits());
+        });
+    }
+
+    #[test]
+    fn rgb_reset_neutralizes_scale_shift_and_follow_together() {
+        with_params(|params| {
+            select_preset(params, 9);
+            set_float(params, RedShift, -4.0);
+            set_float(params, FollowStrength, 70.0);
+            assert!(
+                !read_params(params)
+                    .prepare(0.0, BOUNDS, [1.0; 2])
+                    .identity()
+            );
+            parameter_changed(params, RgbReset.parameter_index()).unwrap();
+            let after = read_params(params);
+            assert!(!after.follows_slide());
+            assert!(after.prepare(0.0, BOUNDS, [1.0; 2]).identity());
+        });
+    }
+
+    #[test]
+    fn presets_render_distinct_motion_and_color_behaviors() {
+        with_params(|params| {
+            let frames: [Vec<_>; 10] = std::array::from_fn(|index| {
+                select_preset(params, index as i32 + 2);
+                let settings = read_params(params);
+                (0..1440)
+                    .map(|frame| settings.prepare(f64::from(frame) / 120.0, BOUNDS, [1.0; 2]))
+                    .collect()
+            });
+            for (index, plans) in frames.iter().enumerate() {
+                assert!(
+                    plans.iter().any(|plan| !plan.identity()),
+                    "プリセット {index} が中立"
+                );
+            }
+            let [
+                handheld,
+                punch,
+                bass,
+                glitch,
+                film,
+                quake,
+                micro,
+                lens,
+                dream,
+                strobe,
+            ] = &frames;
+            let peak_slide = |plans: &[kinejolt_core::FramePlan]| {
+                plans
+                    .iter()
+                    .map(|p| p.slide[0].hypot(p.slide[1]))
+                    .fold(0.0, f32::max)
+            };
+            assert!(peak_slide(micro) < peak_slide(handheld));
+            assert!(peak_slide(handheld) < peak_slide(quake));
+            for bursts in [punch, glitch] {
+                assert!(bursts.iter().filter(|p| p.identity()).count() > bursts.len() / 2);
+            }
+            assert!(film.windows(2).any(|pair| pair[0].slide != pair[1].slide));
+            assert!(film.windows(2).any(|pair| pair[0].slide == pair[1].slide));
+
+            let gradient = |x, _| [x as f32 / 1920.0; 4];
+            assert!(bass.iter().any(|plan| {
+                let [red, _, blue, _] = plan.pixel(1400, 400, gradient);
+                let [left_red, _, left_blue, _] = plan.pixel(519, 400, gradient);
+                plan.inverse_rotation[0] < 0.95 && (red - blue) * (left_red - left_blue) < 0.0
+            }));
+            assert!(
+                lens.iter()
+                    .all(|p| p.rgb_inverse_scale == lens[0].rgb_inverse_scale)
+            );
+            assert!(
+                lens.iter()
+                    .all(|p| p.slide == [0.0; 2] && p.rgb_offset_x == [0.0; 3])
+            );
+            assert!(dream.iter().any(|p| p.inverse_rotation[0] < 0.99));
+            assert!(dream.iter().any(|p| p.inverse_rotation[0] > 1.01));
+            assert!(dream.iter().any(|p| p.blur != [0.0; 4]));
+            assert!(dream.iter().all(|p| p.exposure == 1.0));
+            assert!(strobe.iter().all(|p| p.slide == [0.0; 2]));
+            assert!(strobe.iter().any(|p| p.exposure > 1.1));
+            assert!(strobe.iter().any(|p| p.exposure < 0.9));
+        });
+    }
+
+    #[test]
+    fn typed_values_beyond_the_slider_range_affect_the_render() {
+        with_params(|params| {
+            parameter_changed(params, TimeReset.parameter_index()).unwrap();
+            set_float(params, SlideX, 4100.0);
+            let after = read_params(params);
+            let read = |x, _| [x as f32, 0.0, 0.0, 1.0];
+            // 鏡面反復の周期は 3840 px。x=540 は 4100 px の移動後に x=280 を読む。
+            assert_eq!(
+                after.prepare(0.0, BOUNDS, [1.0; 2]).pixel(540, 100, read)[0],
+                280.0
+            );
+            set_float(params, Amount, 200.0);
+            set_float(params, EvAmount, 200.0);
+            set_float(params, Ev, 12.0);
+            let plan = read_params(params).prepare(0.0, BOUNDS, [1.0; 2]);
+            assert_eq!(
+                plan.pixel(540, 100, |_, _| [1.0, -1.0, 0.0, 1.0]),
+                [281_474_976_710_656.0, -281_474_976_710_656.0, 0.0, 1.0]
+            );
+        });
+    }
+
+    #[cfg(all(windows, feature = "cuda"))]
+    #[test]
+    fn premiere_gpu_uses_the_host_popup_selection_for_the_drawn_frame() {
+        let settings = read(|id| {
+            let value = match id {
+                Mode => premiere_gpu_value(id, 4.0),
+                Edge => premiere_gpu_value(id, 3.0),
+                SlideY => premiere_gpu_value(id, 2.0),
+                _ => id.spec().initial_value(),
+            };
+            Ok::<_, std::convert::Infallible>(value)
+        })
+        .unwrap();
+        let bounds = Rect {
+            right: 4,
+            bottom: 4,
+            ..BOUNDS
+        };
+        let frame = settings.prepare(1.0, bounds, [1.0; 2]);
+        let source = |_, y| [y as f32, 0.0, 0.0, 1.0];
+        assert_eq!(frame.pixel(1, 1, source), [0.0; 4]);
+        assert_eq!(frame.pixel(1, 3, source), [1.0, 0.0, 0.0, 1.0]);
+    }
 }

@@ -219,7 +219,6 @@ mod tests {
         let mut settings = Settings::default();
         settings.motion.mode = Mode::Static;
         settings.edge = Edge::Transparent;
-        settings.slide.enabled = true;
         settings.slide.value.pixels = [0.0, 22.0];
         let read = |_, y| [y as f32, 0.0, 0.0, 1.0];
         for (factor, height, y) in [(2.0, 48, 11), (1.0, 96, 22), (0.5, 192, 44)] {

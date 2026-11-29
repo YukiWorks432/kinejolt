@@ -26,10 +26,9 @@ fn close(actual: Pixel, expected: Pixel) {
 #[test]
 fn zero_amount_preserves_hdr_and_transparency() {
     let mut settings = still();
-    settings.slide.enabled = true;
-    settings.rgb.enabled = true;
-    settings.rgb.value.shift = Some(([-8.0, 0.0, 8.0], 0.0));
-    settings.exposure.enabled = true;
+    settings.slide.value.pixels = [36.0, 22.0];
+    settings.rgb.value.shift = [-8.0, 0.0, 8.0];
+    settings.exposure.value.ev = 0.5;
     settings.seam_blur = 3.0;
     settings.motion.amount = 0.0;
     let original = [1.25, -0.25, 0.1, 0.5];
@@ -43,7 +42,6 @@ fn zero_amount_preserves_hdr_and_transparency() {
 #[test]
 fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
     let mut settings = still();
-    settings.slide.enabled = true;
     settings.slide.value.pixels = [4.0, 2.0];
     settings.motion.amount = 0.5;
     let scaled = Rect {
@@ -62,7 +60,6 @@ fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
 #[test]
 fn edges_fold_repeat_extend_or_discard_at_both_sides() {
     let mut settings = still();
-    settings.slide.enabled = true;
     settings.slide.value.pixels = [2.0, 0.0];
     let read = |x, _| [x as f32, 1.0, 0.0, 1.0];
     for (edge, left, right) in [
@@ -96,7 +93,6 @@ fn seam_blur_softens_repeat_boundary_and_preserves_far_pixels() {
 #[test]
 fn exposure_preserves_negative_hdr_and_alpha() {
     let mut settings = still();
-    settings.exposure.enabled = true;
     settings.exposure.value.ev = 1.0;
     let plan = settings.prepare(0.0, BOUNDS, FULL);
     close(
@@ -108,7 +104,6 @@ fn exposure_preserves_negative_hdr_and_alpha() {
 #[test]
 fn slide_direction_turns_the_axes_before_preview_scaling() {
     let mut settings = still();
-    settings.slide.enabled = true;
     settings.slide.value.pixels = [2.0, 0.0];
     settings.slide.value.direction = 90.0;
     let read = |x, y| [x as f32, y as f32, 0.0, 1.0];
@@ -137,10 +132,8 @@ fn slide_direction_turns_the_axes_before_preview_scaling() {
 #[test]
 fn rotation_and_scale_use_separate_pivots() {
     let mut settings = still();
-    settings.rotation.enabled = true;
     settings.rotation.value.degrees = 90.0;
     settings.rotation.value.center = [2.5 / 8.0, 2.5 / 6.0];
-    settings.scale.enabled = true;
     settings.scale.value.grow = 1.0;
     settings.scale.value.center = [0.5 / 8.0, 0.5 / 6.0];
     let read = |x, y| [x as f32, y as f32, 0.0, 1.0];
@@ -148,7 +141,7 @@ fn rotation_and_scale_use_separate_pivots() {
         settings.prepare(0.0, BOUNDS, FULL).pixel(2, 3, read),
         [1.5, 1.0, 0.0, 1.0],
     );
-    settings.rotation.enabled = false;
+    settings.rotation.value.degrees = 0.0;
     settings.scale.value.grow = 0.0;
     settings.scale.value.shrink = 0.5;
     close(
@@ -160,7 +153,6 @@ fn rotation_and_scale_use_separate_pivots() {
 #[test]
 fn blur_direction_and_aspect_control_the_impulse_spread() {
     let mut settings = still();
-    settings.blur.enabled = true;
     settings.blur.value.radius = 1.0;
     settings.blur.value.direction = 90.0;
     settings.blur.value.aspect = 0.0;
@@ -178,7 +170,6 @@ fn blur_direction_and_aspect_control_the_impulse_spread() {
 #[test]
 fn blur_spreads_a_thin_source_through_intermediate_pixels() {
     let mut settings = still();
-    settings.blur.enabled = true;
     settings.blur.value.radius = 4.0;
     settings.blur.value.aspect = 0.0;
     let bounds = Rect {
@@ -206,7 +197,6 @@ fn blur_spreads_a_thin_source_through_intermediate_pixels() {
 #[test]
 fn wide_blur_covers_thin_lines_along_its_axes() {
     let mut settings = still();
-    settings.blur.enabled = true;
     let bounds = Rect {
         right: 265,
         bottom: 265,
@@ -248,7 +238,6 @@ fn wide_blur_covers_thin_lines_along_its_axes() {
 #[test]
 fn blur_varies_continuously_at_wide_sampling_boundaries() {
     let mut settings = still();
-    settings.blur.enabled = true;
     let bounds = Rect {
         right: 25,
         bottom: 25,
@@ -270,9 +259,7 @@ fn blur_varies_continuously_at_wide_sampling_boundaries() {
 fn oblique_one_axis_blur_stays_on_axis_after_a_subpixel_slide() {
     let mut settings = still();
     settings.edge = Edge::Transparent;
-    settings.slide.enabled = true;
     settings.slide.value.pixels = [0.5, 0.5];
-    settings.blur.enabled = true;
     settings.blur.value.radius = 128.0;
     settings.blur.value.direction = 45.0;
     settings.blur.value.aspect = 0.0;
@@ -315,7 +302,6 @@ fn oblique_one_axis_blur_stays_on_axis_after_a_subpixel_slide() {
 fn oblique_wide_blur_has_no_gaps_in_a_line_or_point_cross_section() {
     let mut settings = still();
     settings.edge = Edge::Transparent;
-    settings.blur.enabled = true;
     settings.blur.value.aspect = 1.0;
     let bounds = Rect {
         right: 401,
@@ -368,7 +354,6 @@ fn oblique_wide_blur_has_no_gaps_in_a_line_or_point_cross_section() {
 #[test]
 fn wide_blur_intermediate_handles_cropped_coordinates_and_large_inverse_transforms() {
     let mut settings = still();
-    settings.blur.enabled = true;
     settings.blur.value.radius = 10.0;
     settings.blur.value.direction = 45.0;
     settings.blur.value.aspect = 0.7;
@@ -429,7 +414,6 @@ fn blur_intermediate(
 #[test]
 fn exposure_direction_constrains_gain() {
     let mut settings = still();
-    settings.exposure.enabled = true;
     settings.exposure.value.ev = -1.0;
     let read = |_, _| [0.5, 1.0, -0.5, 1.0];
     for (direction, expected) in [
@@ -448,11 +432,12 @@ fn exposure_direction_constrains_gain() {
 #[test]
 fn rgb_scaling_and_shift_compose_with_an_independent_center() {
     let mut settings = still();
-    settings.rgb.enabled = true;
     settings.rgb.value = SpatialRgb {
-        scale: Some(([2.0, 1.0, 1.0], [0.0, 0.5])),
-        shift: Some(([1.0, 0.0, -1.0], 0.0)),
-        follow: Some(1.0),
+        scale: [2.0, 1.0, 1.0],
+        center: [0.0, 0.5],
+        shift: [1.0, 0.0, -1.0],
+        direction: 0.0,
+        follow: 1.0,
     };
     let plan = settings.prepare(0.0, BOUNDS, FULL);
     // 出力 x=3 の中心は 3.5。赤は (3.5-1)/2=1.25、青は 4.5 を読む。
@@ -463,9 +448,8 @@ fn rgb_scaling_and_shift_compose_with_an_independent_center() {
 #[test]
 fn follow_slide_contributes_only_when_slide_moves() {
     let mut settings = still();
-    settings.slide.enabled = true;
-    settings.rgb.enabled = true;
-    settings.rgb.value.follow = Some(1.0);
+    settings.slide.value.pixels = [36.0, 22.0];
+    settings.rgb.value.follow = 1.0;
     assert_eq!(settings.prepare(0.0, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
     settings.motion.mode = Mode::Wiggle;
     assert!((1..20).any(|frame| {
@@ -474,7 +458,7 @@ fn follow_slide_contributes_only_when_slide_moves() {
             && plan.rgb_offset_x[1] == 0.0
             && plan.rgb_offset_x[0] == -plan.rgb_offset_x[2]
     }));
-    settings.slide.enabled = false;
+    settings.slide.value.pixels = [0.0; 2];
     assert_eq!(settings.prepare(0.1, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
 }
 
@@ -482,10 +466,8 @@ fn follow_slide_contributes_only_when_slide_moves() {
 fn follow_slide_sees_keyframes_in_static_mode() {
     let mut settings = still();
     settings.motion.amount = 0.5;
-    settings.slide.enabled = true;
     settings.slide.value.pixels = [60.0, 0.0];
-    settings.rgb.enabled = true;
-    settings.rgb.value.follow = Some(1.0);
+    settings.rgb.value.follow = 1.0;
     let times = [0.5 - FOLLOW_SAMPLE_SECONDS, 0.5 + FOLLOW_SAMPLE_SECONDS];
     // 1 秒に 60 px 移動すると、30 fps 相当で 2 px。共通の強さ 50% で色は 1 px ずれる。
     let moving = times.map(|time| {
@@ -504,6 +486,18 @@ fn follow_slide_sees_keyframes_in_static_mode() {
             .rgb_offset_x,
         [0.0; 3],
     );
+
+    settings.motion.amount = 1.0;
+    settings.slide.value.pixels = [0.0; 2];
+    assert!(settings.follows_slide());
+    let crossing = times.map(|time| {
+        let mut sample = settings.slide_sample(time);
+        sample.slide.value.pixels[0] = ((time - 0.5) * 60.0) as f32;
+        sample
+    });
+    let plan = settings.prepare_sampled(0.5, BOUNDS, FULL, Some(crossing));
+    assert_eq!(plan.slide, [0.0; 2]);
+    assert_eq!(plan.rgb_offset_x, [-2.0, 0.0, 2.0]);
 }
 
 #[test]
@@ -512,9 +506,8 @@ fn follow_slide_moves_rgb_even_when_the_rgb_event_is_idle() {
     settings.motion.mode = Mode::Burst;
     settings.motion.duration = 0.2;
     settings.motion.sync = 0.0;
-    settings.slide.enabled = true;
-    settings.rgb.enabled = true;
-    settings.rgb.value.shift = Some(([4.0, 0.0, -4.0], 0.0));
+    settings.slide.value.pixels = [36.0, 22.0];
+    settings.rgb.value.shift = [4.0, 0.0, -4.0];
     let time = (0..1200)
         .map(|frame| f64::from(frame) / 120.0)
         .find(|&time| {
@@ -524,32 +517,13 @@ fn follow_slide_moves_rgb_even_when_the_rgb_event_is_idle() {
                 && (b.slide[0] - a.slide[0]).abs() > 0.1
         })
         .expect("スライドだけが移動する時刻");
-    settings.rgb.value.follow = Some(1.0);
+    settings.rgb.value.follow = 1.0;
     let offset = settings.prepare(time, BOUNDS, FULL).rgb_offset_x;
     assert!(offset[0].abs() > 0.1);
     assert_eq!(offset[1], 0.0);
     assert_eq!(offset[0], -offset[2]);
-    settings.slide.enabled = false;
+    settings.slide.value.pixels = [0.0; 2];
     assert_eq!(settings.prepare(time, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
-}
-
-#[test]
-fn bass_hit_enlarges_the_image_and_separates_channel_scales() {
-    let settings = Settings::preset(2).expect("ベースヒット");
-    let gradient = |x, _| [x as f32, x as f32, x as f32, 1.0];
-    let flat = |_, _| [0.5, 0.5, 0.5, 1.0];
-    assert!((0..480).any(|frame| {
-        let plan = settings.prepare(f64::from(frame) / 120.0, BOUNDS, FULL);
-        let [r, g, b, _] = plan.pixel(6, 3, gradient);
-        let [left_r, left_g, left_b, _] = plan.pixel(1, 3, gradient);
-        // 拡大で左右とも中心寄りを読み、チャンネルの差は中心をまたぐと逆転する。
-        g < 5.9 && left_g > 1.1 && (r - b).abs() > 0.01 && (r - b) * (left_r - left_b) < 0.0
-    }));
-    for frame in 0..480 {
-        let plan = settings.prepare(f64::from(frame) / 120.0, BOUNDS, FULL);
-        assert!(plan.pixel(6, 3, gradient)[1] <= 6.000_001);
-        close(plan.pixel(6, 3, flat), [0.5, 0.5, 0.5, 1.0]);
-    }
 }
 
 #[test]
@@ -559,8 +533,8 @@ fn event_sync_controls_timing_without_sharing_operator_amplitudes() {
     settings.motion.duration = 0.3;
     settings.motion.probability = 0.6;
     settings.motion.sync = 1.0;
-    settings.slide.enabled = true;
-    settings.exposure.enabled = true;
+    settings.slide.value.pixels = [36.0, 22.0];
+    settings.exposure.value.ev = 0.5;
     settings.exposure.rate = 1.7;
     settings.exposure.seed_offset = 7;
     let state = |settings: Settings, frame| {
@@ -583,7 +557,7 @@ fn event_sync_controls_timing_without_sharing_operator_amplitudes() {
 #[test]
 fn same_time_and_seed_are_independent_of_evaluation_order() {
     let mut settings = Settings::default();
-    settings.slide.enabled = true;
+    settings.slide.value.pixels = [36.0, 22.0];
     let time = 0.375;
     for mode in [
         Mode::Wiggle,
@@ -602,17 +576,143 @@ fn same_time_and_seed_are_independent_of_evaluation_order() {
 }
 
 #[test]
-fn all_ten_presets_can_change_an_image() {
-    let read = |x, y| [x as f32 * 0.25, y as f32 * 0.25, 0.25, 1.0];
-    for index in 0..10 {
-        let settings = Settings::preset(index).expect("選択可能なプリセット");
-        assert!(
-            (0..60).any(|frame| settings
-                .prepare(f64::from(frame) / 30.0, BOUNDS, FULL)
-                .pixel(3, 3, read)
-                != read(3, 3)),
-            "プリセット {index} が画素を変化させない"
-        );
+fn rounding_at_neutral_values_preserves_the_pixel_and_skips_the_blur_pass() {
+    let mut settings = still();
+    settings.slide.value.pixels = [f32::EPSILON; 2];
+    settings.rotation.value.degrees = -f32::EPSILON;
+    settings.scale.value.grow = f32::EPSILON;
+    settings.rgb.value.scale = [1.0 + f32::EPSILON, 1.0, 1.0 - f32::EPSILON];
+    settings.rgb.value.shift = [f32::EPSILON, 0.0, -f32::EPSILON];
+    settings.rgb.value.follow = f32::EPSILON;
+    settings.blur.value.radius = f32::EPSILON;
+    settings.seam_blur = f32::EPSILON;
+    settings.exposure.value.ev = f32::EPSILON;
+    let plan = settings.prepare(0.0, BOUNDS, FULL);
+    assert!(!settings.follows_slide());
+    assert!(plan.blur_intermediate_bounds(BOUNDS).is_none());
+    let original = [1.25, -0.25, 0.1, 0.5];
+    assert_eq!(
+        plan.pixel(3, 2, |x, y| {
+            assert_eq!((x, y), (3, 2));
+            original
+        }),
+        original
+    );
+
+    settings.slide.value.pixels[0] = 0.01;
+    let plan = settings.prepare(0.0, BOUNDS, FULL);
+    let sample = plan.pixel(3, 2, |x, _| [x as f32, 0.0, 0.0, 1.0]);
+    assert!((sample[0] - 2.99).abs() < 1.0e-5);
+}
+
+#[test]
+fn expanded_blur_reaches_each_pixel_across_a_large_radius() {
+    let mut settings = still();
+    settings.blur.value.radius = 256.0;
+    settings.blur.value.aspect = 0.0;
+    settings.edge = Edge::Clamp;
+    let wide = Rect {
+        right: 1537,
+        bottom: 1,
+        ..BOUNDS
+    };
+    let plan = settings.prepare(0.0, wide, FULL);
+    // 半径が256 pxなので、中心から左右とも256画素に細線の光が届く。
+    let read = |x, _| [f32::from(u8::from(x == 768)), 0.0, 0.0, 1.0];
+    for x in 512..=1024 {
+        let sample = plan.pixel(x, 0, read);
+        assert!(sample[0] > 0.0, "細線が画素 {x} に届かない");
     }
-    assert!(Settings::preset(10).is_none());
+    for x in [511, 1025] {
+        assert_eq!(plan.pixel(x, 0, read)[0], 0.0);
+    }
+}
+
+#[test]
+fn compounded_transforms_preserve_edge_sampling_beyond_i32() {
+    let mut settings = still();
+    settings.rotation.value.degrees = 180.0;
+    settings.rotation.value.center[0] = 3.0;
+    settings.scale.value.shrink = 0.99;
+    settings.scale.value.center[0] = -2.0;
+    settings.rgb.value.scale[0] = 0.01;
+    let source = Rect {
+        right: 30_000,
+        bottom: 1080,
+        ..BOUNDS
+    };
+    let read = |x, _| [x as f32, 0.0, 0.0, 1.0];
+    // 赤の参照列 2,392,510,208 を 60,000 px の鏡面周期に戻す。
+    let folded = settings.prepare(0.0, source, FULL);
+    assert_eq!(folded.pixel(0, 540, read)[0], 10_208.0);
+    assert_ne!(
+        folded.pixel(128, 540, read)[0],
+        folded.pixel(0, 540, read)[0]
+    );
+
+    settings.edge = Edge::Repeat;
+    assert_eq!(
+        settings.prepare(0.0, source, FULL).pixel(0, 540, read)[0],
+        10_208.0
+    );
+    settings.edge = Edge::Clamp;
+    assert_eq!(
+        settings.prepare(0.0, source, FULL).pixel(0, 540, read)[0],
+        29_999.0
+    );
+    settings.edge = Edge::Transparent;
+    assert_eq!(
+        settings.prepare(0.0, source, FULL).pixel(0, 540, read)[0],
+        0.0
+    );
+}
+
+#[test]
+fn wide_blur_intermediate_keeps_a_far_away_periodic_sample() {
+    let mut settings = still();
+    settings.rotation.value.degrees = 180.0;
+    settings.rotation.value.center[0] = 3.0;
+    settings.scale.value.shrink = 0.99;
+    settings.scale.value.center[0] = -2.0;
+    settings.rgb.value.scale = [0.01; 3];
+    settings.blur.value.radius = 8.0;
+    let source = Rect {
+        right: 30_000,
+        bottom: 1080,
+        ..BOUNDS
+    };
+    let output = Rect {
+        left: 0,
+        top: 540,
+        right: 1,
+        bottom: 541,
+    };
+    let solid = [0.5, 1.0, 0.25, 1.0];
+    let read = |_, _| solid;
+    let plan = settings.prepare(0.0, source, FULL);
+    let (rect, pixels) = blur_intermediate(plan, output, &read).expect("ぼかしの中間面");
+    assert!(rect.width() > 0 && rect.width() < source.width());
+    close(
+        plan.pixel_with_blur(0, 540, read, Some((rect, &pixels))),
+        solid,
+    );
+}
+
+#[test]
+fn distant_seam_blur_preserves_the_pixel_distance_to_the_boundary() {
+    let source = Rect {
+        right: 30_000,
+        bottom: 1,
+        ..BOUNDS
+    };
+    let mut settings = still();
+    settings.edge = Edge::Repeat;
+    settings.seam_blur = 512.0;
+    settings.seam_width = 416.0;
+    let mut plan = settings.prepare(0.0, source, FULL);
+    plan.slide[0] = -2_400_030_208.0;
+    plan.seam_blur[1] = 0.0;
+    // 周期で戻すと x=208。継ぎ目から幅の半分にあるため、左右512 pxの平均が25%混ざる。
+    let read = |x, _| [x as f32, 0.0, 0.0, 1.0];
+    assert_eq!(plan.pixel(0, 0, read)[0], 3_958.0);
 }

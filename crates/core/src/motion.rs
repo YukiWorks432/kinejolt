@@ -10,7 +10,7 @@ pub enum Mode {
     Static,
 }
 
-/// 強さ・確率などの割合は 0.0〜1.0。時刻は秒、速度は Hz。
+/// 強さは 1.0 が 100%。確率などの比率は 0.0〜1.0。時刻は秒、速度は Hz。
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
     pub mode: Mode,
@@ -48,7 +48,6 @@ impl Default for Motion {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Operator<T> {
-    pub enabled: bool,
     pub amount: f32,
     pub rate: f32,
     pub seed_offset: i32,
@@ -58,11 +57,19 @@ pub struct Operator<T> {
 impl<T> Operator<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            enabled: false,
             amount: 1.0,
             rate: 1.0,
             seed_offset: 0,
             value,
+        }
+    }
+
+    fn signal(&self, motion: Motion, seconds: f64, lane: u32, active: bool) -> f32 {
+        let amount = motion.amount * self.amount;
+        if active && amount != 0.0 {
+            amount * motion.signal(seconds, self.rate, self.seed_offset, lane)
+        } else {
+            0.0
         }
     }
 }
@@ -70,10 +77,21 @@ impl<T> Operator<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct SpatialRgb {
     /// 倍率は 1.0 が等倍。中心は元画像に対する割合。
-    pub scale: Option<([f32; 3], [f32; 2])>,
+    pub scale: [f32; 3],
+    pub center: [f32; 2],
     /// チャンネル別の移動距離（px）と角度（度）。
-    pub shift: Option<([f32; 3], f32)>,
-    pub follow: Option<f32>,
+    pub shift: [f32; 3],
+    pub direction: f32,
+    pub follow: f32,
+}
+
+// f32 に変換した割合が中立値から数 ULP ずれた場合にも処理を省く。
+fn neutral(value: f32) -> f32 {
+    if value.abs() <= 4.0 * f32::EPSILON {
+        0.0
+    } else {
+        value
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,11 +113,11 @@ pub struct SlideSample {
 impl SlideSample {
     fn offset(self, preview: [f32; 2]) -> [f32; 2] {
         let slide = self.slide.value;
-        let level = if self.slide.enabled {
-            self.motion.amount * self.slide.amount
-        } else {
-            0.0
-        };
+        let level = self.motion.amount * self.slide.amount;
+        let pixels = slide.pixels.map(neutral);
+        if level == 0.0 || pixels == [0.0; 2] {
+            return [0.0; 2];
+        }
         let signal = |lane| {
             self.motion
                 .signal(self.seconds, self.slide.rate, self.slide.seed_offset, lane)
@@ -109,12 +127,12 @@ impl SlideSample {
         } else {
             0.0
         };
-        let x = slide.pixels[0] * level * signal(0);
-        let y = slide.pixels[1] * level * signal(1);
+        let x = pixels[0] * level * signal(0);
+        let y = pixels[1] * level * signal(1);
         let (sin, cos) = (slide.direction + spread).to_radians().sin_cos();
         [
-            (cos * x - sin * y) * preview[0],
-            (sin * x + cos * y) * preview[1],
+            neutral((cos * x - sin * y) * preview[0]),
+            neutral((sin * x + cos * y) * preview[1]),
         ]
     }
 }
@@ -172,31 +190,33 @@ impl Default for Settings {
         Self {
             motion: Motion::default(),
             slide: Operator::new(Slide {
-                pixels: [36.0, 22.0],
+                pixels: [0.0; 2],
                 direction: 0.0,
                 spread: 0.0,
             }),
             rotation: Operator::new(Rotation {
-                degrees: 6.0,
+                degrees: 0.0,
                 center: [0.5; 2],
             }),
             scale: Operator::new(Scale {
-                grow: 0.15,
+                grow: 0.0,
                 shrink: 0.0,
                 center: [0.5; 2],
             }),
             rgb: Operator::new(SpatialRgb {
-                scale: None,
-                shift: None,
-                follow: None,
+                scale: [1.0; 3],
+                center: [0.5; 2],
+                shift: [0.0; 3],
+                direction: 0.0,
+                follow: 0.0,
             }),
             blur: Operator::new(Blur {
-                radius: 6.0,
+                radius: 0.0,
                 direction: 0.0,
                 aspect: 1.0,
             }),
             exposure: Operator::new(Exposure {
-                ev: 0.5,
+                ev: 0.0,
                 direction: ExposureDirection::Both,
             }),
             edge: Edge::Unfold,
@@ -207,96 +227,17 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn preset(index: usize) -> Option<Self> {
-        let mut settings = Self::default();
-        let mut motion = Motion::default();
-        let mut operators = [false; 6];
-        match index {
-            0 => {
-                operators[0] = true;
-                operators[1] = true;
-                settings.slide.value.pixels = [20.0, 14.0];
-                settings.rotation.value.degrees = 2.5;
-            }
-            1 => {
-                motion.mode = Mode::Burst;
-                operators = [true, true, true, false, true, false];
-                settings.scale.value.shrink = 0.15;
-            }
-            2 => {
-                motion.mode = Mode::Spike;
-                motion.frequency = 2.0;
-                operators[2] = true;
-                operators[3] = true;
-                settings.scale.value.grow = 0.35;
-                settings.rgb.value.scale = Some(([1.06, 1.0, 0.96], [0.5, 0.5]));
-            }
-            3 => {
-                motion.mode = Mode::Hold;
-                operators[0] = true;
-                operators[3] = true;
-                settings.rgb.value.shift = Some(([-16.0, 0.0, 16.0], 0.0));
-            }
-            4 => {
-                motion.mode = Mode::Hold;
-                motion.frequency = 8.0;
-                motion.duration = 1.0;
-                operators[0] = true;
-                settings.slide.value.pixels = [2.0, 4.0];
-            }
-            5 => {
-                motion.frequency = 7.0;
-                operators[0] = true;
-                operators[1] = true;
-                settings.slide.value.pixels = [72.0, 54.0];
-                settings.rotation.value.degrees = 9.0;
-            }
-            6 => {
-                motion.frequency = 5.0;
-                operators[0] = true;
-                settings.slide.value.pixels = [2.0, 2.0];
-            }
-            7 => {
-                motion.mode = Mode::Static;
-                operators[3] = true;
-                settings.rgb.value.scale = Some(([1.015, 1.0, 0.985], [0.5, 0.5]));
-            }
-            8 => {
-                motion.frequency = 0.5;
-                operators[2] = true;
-                operators[4] = true;
-                settings.blur.value.radius = 15.0;
-                settings.scale.value.shrink = 0.15;
-            }
-            9 => {
-                motion.mode = Mode::Spike;
-                motion.frequency = 5.0;
-                operators[5] = true;
-                settings.exposure.value.ev = 2.0;
-            }
-            _ => return None,
-        }
-        settings.motion = motion;
-        [
-            settings.slide.enabled,
-            settings.rotation.enabled,
-            settings.scale.enabled,
-            settings.rgb.enabled,
-            settings.blur.enabled,
-            settings.exposure.enabled,
-        ] = operators;
-        Some(settings)
-    }
-
     /// 比例や時間方向の準備を一度だけ行い、画素ごとの描画から分離する。
     pub fn prepare(&self, seconds: f64, bounds: Rect, preview: [f32; 2]) -> FramePlan {
         self.prepare_sampled(seconds, bounds, preview, None)
     }
 
     pub fn follows_slide(&self) -> bool {
-        self.rgb.enabled
-            && self.rgb.value.follow.is_some_and(|amount| amount != 0.0)
-            && self.rgb.amount * self.motion.amount != 0.0
+        self.follow_amount() != 0.0
+    }
+
+    fn follow_amount(&self) -> f32 {
+        neutral(self.rgb.value.follow) * self.rgb.amount * self.motion.amount
     }
 
     pub fn slide_sample(&self, seconds: f64) -> SlideSample {
@@ -315,68 +256,54 @@ impl Settings {
         follow_samples: Option<[SlideSample; 2]>,
     ) -> FramePlan {
         let motion = self.motion;
-        let strength =
-            |enabled: bool, amount: f32| if enabled { motion.amount * amount } else { 0.0 };
-        let op = |enabled, amount, rate, seed, lane| {
-            strength(enabled, amount) * motion.signal(seconds, rate, seed, lane)
-        };
-        let radians = (self.rotation.value.degrees
-            * op(
-                self.rotation.enabled,
-                self.rotation.amount,
-                self.rotation.rate,
-                self.rotation.seed_offset,
-                2,
-            ))
-        .to_radians();
-        let scale_signal = op(
-            self.scale.enabled,
-            self.scale.amount,
-            self.scale.rate,
-            self.scale.seed_offset,
-            3,
-        );
+        let degrees = neutral(self.rotation.value.degrees);
+        let rotation = degrees * self.rotation.signal(motion, seconds, 2, degrees != 0.0);
+        let radians = neutral(rotation % 360.0).to_radians();
+
         let scale = self.scale.value;
+        let grow = neutral(scale.grow);
+        let shrink = neutral(scale.shrink);
+        let scale_signal = self
+            .scale
+            .signal(motion, seconds, 3, grow != 0.0 || shrink != 0.0);
         let scale_range = if motion.mode == Mode::Static {
-            scale.grow - scale.shrink
+            grow - shrink
         } else if scale_signal >= 0.0 {
-            scale.grow
+            grow
         } else {
-            scale.shrink
+            shrink
         };
-        let inverse_zoom = (1.0 + scale_range * scale_signal).max(0.01).recip();
-        let rgb = op(
-            self.rgb.enabled,
-            self.rgb.amount,
-            self.rgb.rate,
-            self.rgb.seed_offset,
+        let inverse_zoom = (1.0 + neutral(scale_range * scale_signal))
+            .max(0.01)
+            .recip();
+        let rgb = self.rgb.value;
+        let scales = rgb.scale.map(|value| neutral(value - 1.0));
+        let distances = rgb.shift.map(neutral);
+        let rgb_signal = self.rgb.signal(
+            motion,
+            seconds,
             4,
+            scales != [0.0; 3] || distances != [0.0; 3],
         );
-        let (scales, center) = self.rgb.value.scale.unwrap_or(([1.0; 3], [0.5; 2]));
-        let (distances, angle) = self.rgb.value.shift.unwrap_or(([0.0; 3], 0.0));
-        let (sin, cos) = angle.to_radians().sin_cos();
+        let (sin, cos) = rgb.direction.to_radians().sin_cos();
         // スライドの前後の位置を比較し、時間モードとキーフレームの両方による速度を測る。
-        let follow = self
-            .rgb
-            .value
-            .follow
-            .filter(|_| self.follows_slide())
-            .map_or([0.0; 2], |amount| {
-                let [before, after] = follow_samples.unwrap_or_else(|| {
-                    [
-                        seconds - FOLLOW_SAMPLE_SECONDS,
-                        seconds + FOLLOW_SAMPLE_SECONDS,
-                    ]
-                    .map(|time| self.slide_sample(time))
-                });
-                let elapsed = after.seconds - before.seconds;
-                let scale = (1.0 / (30.0 * elapsed)) as f32
-                    * amount
-                    * strength(self.rgb.enabled, self.rgb.amount);
-                let a = before.offset(preview);
-                let b = after.offset(preview);
-                [(b[0] - a[0]) * scale, (b[1] - a[1]) * scale]
+        let follow_amount = self.follow_amount();
+        let follow = if follow_amount == 0.0 {
+            [0.0; 2]
+        } else {
+            let [before, after] = follow_samples.unwrap_or_else(|| {
+                [
+                    seconds - FOLLOW_SAMPLE_SECONDS,
+                    seconds + FOLLOW_SAMPLE_SECONDS,
+                ]
+                .map(|time| self.slide_sample(time))
             });
+            let elapsed = after.seconds - before.seconds;
+            let factor = follow_amount * (1.0 / (30.0 * elapsed)) as f32;
+            let a = before.offset(preview);
+            let b = after.offset(preview);
+            [(b[0] - a[0]) * factor, (b[1] - a[1]) * factor]
+        };
         let (rot_sin, rot_cos) = radians.sin_cos();
         let sin_x = rot_sin * preview[0] / preview[1];
         let sin_y = rot_sin * preview[1] / preview[0];
@@ -392,28 +319,17 @@ impl Settings {
             ((1.0 - rot_cos) * rx - sin_x * ry) * inverse_zoom + (1.0 - inverse_zoom) * sx,
             (sin_y * rx + (1.0 - rot_cos) * ry) * inverse_zoom + (1.0 - inverse_zoom) * sy,
         ];
-        let blur = self.blur.value.radius
-            * op(
-                self.blur.enabled,
-                self.blur.amount,
-                self.blur.rate,
-                self.blur.seed_offset,
-                5,
-            )
-            .abs();
+        let radius = neutral(self.blur.value.radius);
+        let blur = neutral(radius * self.blur.signal(motion, seconds, 5, radius != 0.0).abs());
         let (blur_sin, blur_cos) = self.blur.value.direction.to_radians().sin_cos();
         let blur_cross = blur * self.blur.value.aspect;
-        let exposure_signal = op(
-            self.exposure.enabled,
-            self.exposure.amount,
-            self.exposure.rate,
-            self.exposure.seed_offset,
-            6,
-        );
+
+        let ev = neutral(self.exposure.value.ev);
+        let ev = neutral(ev * self.exposure.signal(motion, seconds, 6, ev != 0.0));
         let ev = match self.exposure.value.direction {
-            ExposureDirection::Both => self.exposure.value.ev * exposure_signal,
-            ExposureDirection::Brighten => (self.exposure.value.ev * exposure_signal).abs(),
-            ExposureDirection::Darken => -(self.exposure.value.ev * exposure_signal).abs(),
+            ExposureDirection::Both => ev,
+            ExposureDirection::Brighten => ev.abs(),
+            ExposureDirection::Darken => -ev.abs(),
         };
         FramePlan {
             bounds,
@@ -425,13 +341,14 @@ impl Settings {
                 sin_y * inverse_zoom,
             ],
             transform_offset,
-            rgb_center: position(center),
-            rgb_inverse_scale: scales.map(|scale| (1.0 + (scale - 1.0) * rgb).max(0.01).recip()),
+            rgb_center: position(rgb.center),
+            rgb_inverse_scale: scales
+                .map(|scale| (1.0 + neutral(scale * rgb_signal)).max(0.01).recip()),
             rgb_offset_x: std::array::from_fn(|i| {
-                distances[i] * cos * preview[0] * rgb + follow[0] * (i as f32 - 1.0)
+                neutral(distances[i] * cos * preview[0] * rgb_signal + follow[0] * (i as f32 - 1.0))
             }),
             rgb_offset_y: std::array::from_fn(|i| {
-                distances[i] * sin * preview[1] * rgb + follow[1] * (i as f32 - 1.0)
+                neutral(distances[i] * sin * preview[1] * rgb_signal + follow[1] * (i as f32 - 1.0))
             }),
             blur: [
                 blur * blur_cos * preview[0],
@@ -439,7 +356,7 @@ impl Settings {
                 -blur_cross * blur_sin * preview[0],
                 blur_cross * blur_cos * preview[1],
             ],
-            seam_blur: preview.map(|factor| self.seam_blur * motion.amount * factor),
+            seam_blur: preview.map(|factor| neutral(self.seam_blur * motion.amount * factor)),
             seam_width: preview.map(|factor| self.seam_width * factor),
             exposure: ev.exp2(),
         }

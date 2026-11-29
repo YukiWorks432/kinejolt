@@ -65,7 +65,12 @@ __device__ static void write_pixel(const Image& image, int x, int y, Pixel sampl
         int index = i == 3 ? 3 : 2 - i;
         if (image.format == 2) {
             unsigned short half;
-            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(half) : "f"(sample.channels[i]));
+            float value = sample.channels[i];
+            // 露出が半精度の表現域を超えた場合、有限値のまま格納する。
+            if (unpremultiply && i < 3 && isfinite(value)) {
+                value = fminf(65504.0f, fmaxf(-65504.0f, value));
+            }
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(half) : "f"(value));
             reinterpret_cast<unsigned short*>(address)[index] = half;
         } else {
             reinterpret_cast<float*>(address)[index] = sample.channels[i];
@@ -73,16 +78,16 @@ __device__ static void write_pixel(const Image& image, int x, int y, Pixel sampl
     }
 }
 
-__device__ static int modulo(int value, int size) {
-    int res = value % size;
+__device__ static int modulo(long long value, int size) {
+    int res = (int)(value % size);
     return res < 0 ? res + size : res;
 }
 
-__device__ static bool map_coordinate(int& x, int start, int end, unsigned int edge) {
+__device__ static bool map_coordinate(long long& x, int start, int end, unsigned int edge) {
     if (x >= start && x < end) return true;
     int size = end - start;
     if (size <= 0) return false;
-    int local = x - start;
+    long long local = x - start;
     switch (edge) {
         case 0:
             local = modulo(local, 2 * size);
@@ -101,20 +106,20 @@ __device__ static bool map_coordinate(int& x, int start, int end, unsigned int e
     return true;
 }
 
-__device__ static Pixel tap(const Image& image, const FramePlan& plan, int x, int y) {
+__device__ static Pixel tap(const Image& image, const FramePlan& plan, long long x, long long y) {
     if (!map_coordinate(x, plan.bounds.left, plan.bounds.right, plan.edge)
         || !map_coordinate(y, plan.bounds.top, plan.bounds.bottom, plan.edge)) {
         return {};
     }
-    return raw_pixel(image, x, y, true);
+    return raw_pixel(image, (int)x, (int)y, true);
 }
 
 template <typename Read>
 __device__ static Pixel interpolate(float x, float y, Read at) {
     x -= 0.5f;
     y -= 0.5f;
-    int ix = __float2int_rd(x);
-    int iy = __float2int_rd(y);
+    long long ix = __float2ll_rd(x);
+    long long iy = __float2ll_rd(y);
     float u = x - ix;
     float v = y - iy;
     Pixel a = at(ix, iy);
@@ -131,7 +136,7 @@ __device__ static Pixel interpolate(float x, float y, Read at) {
 }
 
 __device__ static Pixel bilinear(const Image& image, const FramePlan& plan, float x, float y) {
-    return interpolate(x, y, [&](int ix, int iy) { return tap(image, plan, ix, iy); });
+    return interpolate(x, y, [&](long long ix, long long iy) { return tap(image, plan, ix, iy); });
 }
 
 __device__ static bool has_seam(const FramePlan& plan) {
@@ -143,13 +148,20 @@ __device__ static Pixel seam(const Image& image, const FramePlan& plan, float x,
     Pixel sample = bilinear(image, plan, x, y);
     if (!has_seam(plan)) return sample;
     for (int axis = 0; axis < 2; ++axis) {
-        float size = axis == 0 ? plan.bounds.right - plan.bounds.left : plan.bounds.bottom - plan.bounds.top;
-        float offset = axis == 0 ? x - plan.bounds.left : y - plan.bounds.top;
+        int start = axis == 0 ? plan.bounds.left : plan.bounds.top;
+        int size = (axis == 0 ? plan.bounds.right : plan.bounds.bottom) - start;
+        float position = axis == 0 ? x : y;
+        float offset = position - start;
         float radius = plan.seam_blur[axis];
         float width = plan.seam_width[axis];
         if (size <= 0 || radius == 0 || width == 0) continue;
         float local = offset - size * floorf(offset / size);
-        float weight = fmaxf(0.0f, 1.0f - fminf(local, size - local) / width);
+        if (fabsf(offset) >= 8388608.0f) {
+            // 画素位置が大きい場合は、境界からの距離を丸める前に周期へ戻す。
+            long long pixel = __float2ll_rd(position);
+            local = modulo(pixel - start, size) + (position - pixel);
+        }
+        float weight = fmaxf(0.0f, 1.0f - fminf(local, (float)size - local) / width);
         if (weight == 0.0f) continue;
         weight = 0.5f * weight * weight * (3.0f - 2.0f * weight);
         float dx = axis == 0 ? radius : 0.0f;
@@ -203,7 +215,7 @@ __device__ static Pixel blur_second(const Image& image, const Image& intermediat
     };
     if (raster_weight == 0.0f) return direct();
     Pixel raster = blur_axis(x, y, dx, dy, [&](float sx, float sy) {
-        return interpolate(sx, sy, [&](int ix, int iy) {
+        return interpolate(sx, sy, [&](long long ix, long long iy) {
             if (!intermediate.address) return blur_first(image, plan, ix + 0.5f, iy + 0.5f);
             const Rect& r = intermediate.rect;
             if (plan.edge <= 1 && (ix < r.left || ix >= r.right || iy < r.top || iy >= r.bottom)) {
@@ -214,7 +226,8 @@ __device__ static Pixel blur_second(const Image& image, const Image& intermediat
                 ix = ix < r.left ? r.left : (ix < r.right ? ix : r.right - 1);
                 iy = iy < r.top ? r.top : (iy < r.bottom ? iy : r.bottom - 1);
             }
-            return raw_pixel(intermediate, ix, iy, false);
+            if (ix < r.left || ix >= r.right || iy < r.top || iy >= r.bottom) return Pixel{};
+            return raw_pixel(intermediate, (int)ix, (int)iy, false);
         });
     });
     return raster_weight == 1.0f ? raster : blend_pixels(direct(), raster, raster_weight);
