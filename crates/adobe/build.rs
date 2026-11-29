@@ -42,7 +42,7 @@ fn main() {
         Property::AE_Reserved_Info(8),
         Property::AE_Effect_Support_URL("https://github.com/YukiWorks432/kinejolt"),
     ]);
-    println!("cargo:rustc-cfg=with_premiere");
+    println!("cargo:rustc-check-cfg=cfg(with_premiere)");
     println!("cargo:rustc-cfg=catch_panics");
     if cfg!(all(windows, feature = "cuda")) {
         let compiler = "../../scripts/compile_cuda.py";

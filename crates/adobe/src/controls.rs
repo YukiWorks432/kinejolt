@@ -899,9 +899,7 @@ pub(crate) fn read_slide_sample<E>(
     v: impl Fn(Id) -> Result<f64, E>,
 ) -> Result<SlideSample, E> {
     let amount = v(Amount)? as f32 / 100.0;
-    if let Some(preset) = preset(v(Preset)? as i32, amount) {
-        return Ok(preset.slide_sample(seconds));
-    }
+    // スライド追従を有効にできるのは手動設定のときだけ。
     Ok(SlideSample {
         seconds,
         motion: motion(&v, amount)?,
@@ -1036,7 +1034,7 @@ fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
 }
 
 pub(crate) fn visibility(
-    params: &mut ae::Parameters<Id>,
+    params: &ae::Parameters<Id>,
     input: ae::InData,
     plugin: Option<ae::aegp::PluginId>,
 ) -> Result<(), ae::Error> {
@@ -1046,12 +1044,15 @@ pub(crate) fn visibility(
                 continue;
             }
             let hidden = !shown(spec.show, |id| ae_value(params, id))?;
-            let mut param = params.get_mut(spec.id)?;
+            let param = params.get(spec.id)?;
             if param.ui_flags().contains(ae::ParamUIFlags::INVISIBLE) == hidden {
                 continue;
             }
-            param.set_ui_flag(ae::ParamUIFlags::INVISIBLE, hidden);
-            param.update_param_ui()?;
+            // PF_UpdateParamUI はホスト所有の定義を編集せず、そのコピーを渡す。
+            let mut definition = *param.as_ref();
+            let mut update = ae::ParamDef::from_raw(input, &mut definition, param.index());
+            update.set_ui_flag(ae::ParamUIFlags::INVISIBLE, hidden);
+            update.update_param_ui()?;
         }
     } else if let Some(plugin) = plugin {
         let effect = input.effect().aegp_effect(plugin)?;

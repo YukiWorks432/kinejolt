@@ -11,14 +11,14 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-cuda = []
+cuda = ["dep:premiere"]
 
 [dependencies]
 kinejolt-core = { path = "../core" }
 after-effects = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17" }
-premiere = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17" }
 
 [target.'cfg(windows)'.dependencies]
+premiere = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17", optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
     "Win32_Storage_FileSystem",

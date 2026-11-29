@@ -162,13 +162,7 @@ unsafe extern "C" fn render(
             bottom: bounds.bottom - bounds.top,
         };
         let (x, y) = render.downsample_factor();
-        let scale = [x, y].map(|value| {
-            if value.is_finite() && value > 0.0 {
-                value
-            } else {
-                1.0
-            }
-        });
+        let scale = [x, y].map(preview_multiplier);
         let plan = settings.prepare_sampled(time as f64 / tick_rate as f64, rect, scale, follow);
         let make_image = |frame| {
             cuda::Image::new(
@@ -204,4 +198,40 @@ unsafe extern "C" fn render(
 fn pr_error(error: cuda::Failure) -> pr::Error {
     error.report();
     pr::Error::Fail
+}
+
+fn preview_multiplier(factor: f32) -> f32 {
+    // Premiere は入力寸法を GPU 描画寸法で割った係数を渡す。
+    if factor.is_finite() && factor > 0.0 {
+        factor.recip()
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinejolt_core::{Edge, Mode, Settings};
+
+    #[test]
+    fn preview_uses_the_ratio_of_rendered_pixels_to_source_pixels() {
+        let mut settings = Settings::default();
+        settings.motion.mode = Mode::Static;
+        settings.edge = Edge::Transparent;
+        settings.slide.enabled = true;
+        settings.slide.value.pixels = [0.0, 22.0];
+        let read = |_, y| [y as f32, 0.0, 0.0, 1.0];
+        for (factor, height, y) in [(2.0, 48, 11), (1.0, 96, 22), (0.5, 192, 44)] {
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: height,
+            };
+            let plan = settings.prepare(0.0, bounds, [1.0, preview_multiplier(factor)]);
+            assert_eq!(plan.pixel(1, y - 1, read), [0.0; 4]);
+            assert_eq!(plan.pixel(1, y + 1, read), [1.0, 0.0, 0.0, 1.0]);
+        }
+    }
 }
