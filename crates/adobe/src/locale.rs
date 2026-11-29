@@ -1,6 +1,12 @@
 use crate::ae;
 use std::ffi::CString;
 
+#[cfg(target_os = "macos")]
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn GetApplicationTextEncoding() -> u32;
+}
+
 pub(crate) fn japanese(input: ae::InData) -> bool {
     if input.is_premiere() {
         premiere_language().is_some_and(|language| language.starts_with("ja"))
@@ -27,10 +33,14 @@ pub(crate) fn encode(input: ae::InData, text: &str) -> Option<CString> {
     };
     #[cfg(target_os = "macos")]
     let bytes = {
-        let _ = input;
         use objc2_core_foundation::{CFRange, CFString};
         let source = CFString::from_str(text);
-        let encoding = CFString::system_encoding();
+        // After Effects の従来 API は、アプリ固有の文字コードを参照する。
+        let encoding = if input.is_premiere() {
+            CFString::system_encoding()
+        } else {
+            unsafe { GetApplicationTextEncoding() }
+        };
         let length = source.length();
         let size = CFString::maximum_size_for_encoding(length, encoding);
         let mut bytes = vec![0_u8; usize::try_from(size).ok()?];
