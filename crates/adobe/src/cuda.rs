@@ -13,6 +13,8 @@ type Push = unsafe extern "system" fn(Handle) -> Status;
 type Pop = unsafe extern "system" fn(*mut Handle) -> Status;
 type Load = unsafe extern "system" fn(*mut Handle, *const c_void) -> Status;
 type GetFunction = unsafe extern "system" fn(*mut Handle, Handle, *const i8) -> Status;
+type Allocate = unsafe extern "system" fn(*mut u64, usize) -> Status;
+type Free = unsafe extern "system" fn(u64) -> Status;
 type Launch = unsafe extern "system" fn(
     Handle,
     u32,
@@ -57,6 +59,8 @@ struct Driver {
     launch: Launch,
     sync: Push,
     unload: Push,
+    allocate: Allocate,
+    free: Free,
 }
 
 impl Driver {
@@ -79,6 +83,8 @@ impl Driver {
             launch: symbol!("cuLaunchKernel", Launch),
             sync: symbol!("cuStreamSynchronize", Push),
             unload: symbol!("cuModuleUnload", Push),
+            allocate: symbol!("cuMemAlloc_v2", Allocate),
+            free: symbol!("cuMemFree_v2", Free),
             _library: library,
         })
     }
@@ -96,6 +102,17 @@ struct Current<'a>(&'a Driver);
 impl Drop for Current<'_> {
     fn drop(&mut self) {
         unsafe { (self.0.pop)(&mut null_mut()) };
+    }
+}
+
+struct DeviceBuffer<'a> {
+    address: u64,
+    driver: &'a Driver,
+}
+
+impl Drop for DeviceBuffer<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.driver.free)(self.address) };
     }
 }
 
@@ -169,6 +186,7 @@ pub(crate) struct Kernel {
     stream: usize,
     module: usize,
     function: usize,
+    blur_first: usize,
 }
 
 impl Kernel {
@@ -180,21 +198,26 @@ impl Kernel {
         check("cuModuleLoadData", unsafe {
             (driver.load)(&mut module, ptx.as_ptr().cast())
         })?;
-        let mut function = null_mut();
-        let entry: &CStr = c"kinejolt_render";
-        if let Err(error) = check("cuModuleGetFunction", unsafe {
-            (driver.get)(&mut function, module, entry.as_ptr())
-        }) {
+        let get = |entry: &CStr| {
+            let mut function = null_mut();
+            check("cuModuleGetFunction", unsafe {
+                (driver.get)(&mut function, module, entry.as_ptr())
+            })?;
+            Ok::<_, Failure>(function as usize)
+        };
+        let functions = get(c"kinejolt_render")
+            .and_then(|render| get(c"kinejolt_blur_first").map(|blur| (render, blur)));
+        let (function, blur_first) = functions.inspect_err(|_| {
             unsafe { (driver.unload)(module) };
-            return Err(error);
-        }
+        })?;
         drop(current);
         Ok(Self {
             driver,
             context: context as usize,
             stream: stream as usize,
             module: module as usize,
-            function: function as usize,
+            function,
+            blur_first,
         })
     }
 
@@ -205,20 +228,69 @@ impl Kernel {
         mut plan: FramePlan,
     ) -> Result<(), Failure> {
         let _current = self.driver.enter(self.context as Handle)?;
-        let mut identity = u32::from(plan.identity());
-        let mut args = [
-            (&raw mut input).cast(),
-            (&raw mut output).cast(),
-            (&raw mut plan).cast(),
-            (&raw mut identity).cast(),
-        ];
-        let width = output.rect.width() as u32;
-        let height = output.rect.height() as u32;
+        let mut intermediate = Image {
+            address: 0,
+            stride: 0,
+            rect: output.rect,
+            format: Format::AeBgraF32,
+        };
+        let _buffer = if let Some(rect) = plan.blur_intermediate_bounds(output.rect) {
+            let stride = rect.width() as usize * 16;
+            let size = stride
+                .checked_mul(rect.height() as usize)
+                .ok_or(Failure("CUDA blur buffer size", 0))?;
+            let mut address = 0;
+            check("cuMemAlloc_v2", unsafe {
+                (self.driver.allocate)(&mut address, size)
+            })?;
+            intermediate.address = address;
+            intermediate.rect = rect;
+            intermediate.stride = stride as i64;
+            Some(DeviceBuffer {
+                address,
+                driver: &self.driver,
+            })
+        } else {
+            None
+        };
+        let launched = (|| {
+            if intermediate.address != 0 {
+                self.launch(
+                    self.blur_first,
+                    intermediate.rect,
+                    &mut [
+                        (&raw mut input).cast(),
+                        (&raw mut intermediate).cast(),
+                        (&raw mut plan).cast(),
+                    ],
+                )?;
+            }
+            let mut identity = u32::from(plan.identity());
+            self.launch(
+                self.function,
+                output.rect,
+                &mut [
+                    (&raw mut input).cast(),
+                    (&raw mut output).cast(),
+                    (&raw mut plan).cast(),
+                    (&raw mut identity).cast(),
+                    (&raw mut intermediate).cast(),
+                ],
+            )
+        })();
+        // 途中で起動に失敗しても、同じストリームの作業を終えてから中間面を解放する。
+        let synchronized = check("cuStreamSynchronize", unsafe {
+            (self.driver.sync)(self.stream as Handle)
+        });
+        launched.and(synchronized)
+    }
+
+    fn launch(&self, function: usize, rect: Rect, args: &mut [Handle]) -> Result<(), Failure> {
         check("cuLaunchKernel", unsafe {
             (self.driver.launch)(
-                self.function as Handle,
-                width.div_ceil(16),
-                height.div_ceil(16),
+                function as Handle,
+                (rect.width() as u32).div_ceil(16),
+                (rect.height() as u32).div_ceil(16),
                 1,
                 16,
                 16,
@@ -228,10 +300,6 @@ impl Kernel {
                 args.as_mut_ptr(),
                 null::<c_void>().cast_mut().cast(),
             )
-        })?;
-        // 出力をホストへ返す前に、このストリームの描画結果と実行時エラーを確定する。
-        check("cuStreamSynchronize", unsafe {
-            (self.driver.sync)(self.stream as Handle)
         })
     }
 }

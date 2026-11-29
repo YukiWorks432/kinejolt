@@ -349,6 +349,30 @@ fn render(
             source_layout.format.decode(&source_bytes[range])
         })
     };
+    let intermediate = plan
+        .blur_intermediate_bounds(destination.rect)
+        .map(|rect| {
+            let count = (rect.width() as usize)
+                .checked_mul(rect.height() as usize)
+                .ok_or(ae::Error::OutOfMemory)?;
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(count)
+                .map_err(|_| ae::Error::OutOfMemory)?;
+            for y in rect.top..rect.bottom {
+                if (y - rect.top) % 32 == 0 {
+                    input.interact().abort()?;
+                }
+                for x in rect.left..rect.right {
+                    pixels.push(plan.blur_intermediate_pixel(x, y, &read));
+                }
+            }
+            Ok::<_, ae::Error>((rect, pixels))
+        })
+        .transpose()?;
+    let intermediate = intermediate
+        .as_ref()
+        .map(|(rect, pixels)| (*rect, pixels.as_slice()));
     for y in destination.rect.top..destination.rect.bottom {
         if (y - destination.rect.top) % 32 == 0 {
             input.interact().abort()?;
@@ -367,7 +391,9 @@ fn render(
                     pixel.fill(0);
                 }
             } else {
-                destination.format.encode(plan.pixel(x, y, read), pixel);
+                destination
+                    .format
+                    .encode(plan.pixel_with_blur(x, y, read, intermediate), pixel);
             }
         }
     }

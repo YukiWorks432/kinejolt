@@ -1,5 +1,6 @@
 use kinejolt_core::{
-    Edge, ExposureDirection, FOLLOW_SAMPLE_SECONDS, Mode, Pixel, Rect, Settings, SpatialRgb,
+    Edge, ExposureDirection, FOLLOW_SAMPLE_SECONDS, FramePlan, Mode, Pixel, Rect, Settings,
+    SpatialRgb,
 };
 
 const BOUNDS: Rect = Rect {
@@ -263,6 +264,121 @@ fn blur_varies_continuously_at_wide_sampling_boundaries() {
             assert!((below.pixel(x, 12, line)[0] - above.pixel(x, 12, line)[0]).abs() < 0.001);
         }
     }
+}
+
+#[test]
+fn oblique_wide_blur_has_no_gaps_in_a_line_or_point_cross_section() {
+    let mut settings = still();
+    settings.edge = Edge::Transparent;
+    settings.blur.enabled = true;
+    settings.blur.value.aspect = 1.0;
+    let bounds = Rect {
+        right: 401,
+        bottom: 401,
+        ..BOUNDS
+    };
+    let center = 200;
+    let read = |x, y| {
+        [
+            f32::from(x == center),
+            f32::from(x == center && y == center),
+            0.0,
+            1.0,
+        ]
+    };
+    for (degrees, radius) in [(45.0_f32, 128.0), (30.0, 64.0)] {
+        settings.blur.value.direction = degrees;
+        settings.blur.value.radius = radius;
+        let plan = settings.prepare(0.0, bounds, FULL);
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let line_reach = (radius * (sin + cos)).floor() as i32;
+        let point_reach = (radius / cos.max(sin)).floor() as i32;
+        let roi = Rect {
+            top: center,
+            bottom: center + 1,
+            ..bounds
+        };
+        let intermediate = blur_intermediate(plan, roi, &read);
+        let prepared = intermediate
+            .as_ref()
+            .map(|(rect, samples)| (*rect, samples.as_slice()));
+        for x in -line_reach + 3..=line_reach - 3 {
+            let sample = plan.pixel_with_blur(center + x, center, read, prepared);
+            assert!(sample[0] > 0.0, "line, direction={degrees} x={x}");
+            if x.abs() < point_reach - 3 {
+                assert!(sample[1] > 0.0, "point, direction={degrees} x={x}");
+            }
+        }
+        for side in [-1, 1] {
+            let line_out =
+                plan.pixel_with_blur(center + side * (line_reach + 4), center, read, prepared);
+            let point_out =
+                plan.pixel_with_blur(center + side * (point_reach + 4), center, read, prepared);
+            assert_eq!(line_out[0], 0.0);
+            assert_eq!(point_out[1], 0.0);
+        }
+    }
+}
+
+#[test]
+fn wide_blur_intermediate_handles_cropped_coordinates_and_large_inverse_transforms() {
+    let mut settings = still();
+    settings.blur.enabled = true;
+    settings.blur.value.radius = 10.0;
+    settings.blur.value.direction = 45.0;
+    settings.blur.value.aspect = 0.7;
+    settings.seam_blur = 2.0;
+    settings.seam_width = 3.0;
+    let bounds = Rect {
+        left: 12,
+        top: -8,
+        right: 43,
+        bottom: 24,
+    };
+    let roi = Rect {
+        left: 20,
+        top: -2,
+        right: 28,
+        bottom: 6,
+    };
+    let read = |x, y| {
+        let alpha = if x >= 17 && y >= 0 { 0.5 } else { 0.0 };
+        [x as f32 * alpha, y as f32 * alpha, alpha, alpha]
+    };
+    for edge in [Edge::Unfold, Edge::Repeat, Edge::Clamp, Edge::Transparent] {
+        settings.edge = edge;
+        let mut plan = settings.prepare(0.0, bounds, FULL);
+        plan.slide = [20.0, -10.0];
+        plan.inverse_rotation = [0.87, 0.5, 0.5];
+        plan.rgb_inverse_scale = [1.1, 60.0, 0.8];
+        let (rect, samples) = blur_intermediate(plan, roi, &read).unwrap();
+        assert!(rect.width() <= bounds.width() * 2 && rect.height() <= bounds.height() * 2);
+        for (x, y) in [(20, -2), (20, 5), (27, -2), (27, 5), (24, 1)] {
+            let tiled = plan.pixel_with_blur(x, y, read, Some((rect, &samples)));
+            let reference = plan.pixel(x, y, read);
+            // 遠い周期から読み込む参照と、元の周期で補間する中間面では丸めが異なる。
+            for (actual, expected) in tiled.into_iter().zip(reference) {
+                assert!(
+                    (actual - expected).abs() < 0.0001,
+                    "{edge:?} at ({x}, {y}): {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+fn blur_intermediate(
+    plan: FramePlan,
+    roi: Rect,
+    read: &impl Fn(i32, i32) -> Pixel,
+) -> Option<(Rect, Vec<Pixel>)> {
+    let rect = plan.blur_intermediate_bounds(roi)?;
+    let samples = (rect.top..rect.bottom)
+        .flat_map(|y| {
+            (rect.left..rect.right).map(move |x| plan.blur_intermediate_pixel(x, y, read))
+        })
+        .collect();
+    Some((rect, samples))
 }
 
 #[test]
