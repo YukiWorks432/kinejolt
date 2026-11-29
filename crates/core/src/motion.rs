@@ -83,6 +83,42 @@ pub struct Slide {
     pub spread: f32,
 }
 
+pub const FOLLOW_SAMPLE_SECONDS: f64 = 1.0 / 240.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SlideSample {
+    pub seconds: f64,
+    pub motion: Motion,
+    pub slide: Operator<Slide>,
+}
+
+impl SlideSample {
+    fn offset(self, preview: [f32; 2]) -> [f32; 2] {
+        let slide = self.slide.value;
+        let level = if self.slide.enabled {
+            self.motion.amount * self.slide.amount
+        } else {
+            0.0
+        };
+        let signal = |lane| {
+            self.motion
+                .signal(self.seconds, self.slide.rate, self.slide.seed_offset, lane)
+        };
+        let spread = if self.motion.mode != Mode::Static && slide.spread != 0.0 {
+            slide.spread * signal(7)
+        } else {
+            0.0
+        };
+        let x = slide.pixels[0] * level * signal(0);
+        let y = slide.pixels[1] * level * signal(1);
+        let (sin, cos) = (slide.direction + spread).to_radians().sin_cos();
+        [
+            (cos * x - sin * y) * preview[0],
+            (sin * x + cos * y) * preview[1],
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Rotation {
     pub degrees: f32,
@@ -254,28 +290,35 @@ impl Settings {
 
     /// 比例や時間方向の準備を一度だけ行い、画素ごとの描画から分離する。
     pub fn prepare(&self, seconds: f64, bounds: Rect, preview: [f32; 2]) -> FramePlan {
+        self.prepare_sampled(seconds, bounds, preview, None)
+    }
+
+    pub fn follows_slide(&self) -> bool {
+        self.rgb.enabled
+            && self.rgb.value.follow.is_some_and(|amount| amount != 0.0)
+            && self.rgb.amount * self.motion.amount != 0.0
+    }
+
+    pub fn slide_sample(&self, seconds: f64) -> SlideSample {
+        SlideSample {
+            seconds,
+            motion: self.motion,
+            slide: self.slide,
+        }
+    }
+
+    pub fn prepare_sampled(
+        &self,
+        seconds: f64,
+        bounds: Rect,
+        preview: [f32; 2],
+        follow_samples: Option<[SlideSample; 2]>,
+    ) -> FramePlan {
         let motion = self.motion;
         let strength =
             |enabled: bool, amount: f32| if enabled { motion.amount * amount } else { 0.0 };
         let op = |enabled, amount, rate, seed, lane| {
             strength(enabled, amount) * motion.signal(seconds, rate, seed, lane)
-        };
-        let slide = |time| {
-            let level = strength(self.slide.enabled, self.slide.amount);
-            let signal = |lane| motion.signal(time, self.slide.rate, self.slide.seed_offset, lane);
-            let slide = self.slide.value;
-            let spread = if motion.mode != Mode::Static && slide.spread != 0.0 {
-                slide.spread * signal(7)
-            } else {
-                0.0
-            };
-            let x = slide.pixels[0] * level * signal(0);
-            let y = slide.pixels[1] * level * signal(1);
-            let (sin, cos) = (slide.direction + spread).to_radians().sin_cos();
-            [
-                (cos * x - sin * y) * preview[0],
-                (sin * x + cos * y) * preview[1],
-            ]
         };
         let radians = (self.rotation.value.degrees
             * op(
@@ -312,19 +355,25 @@ impl Settings {
         let (scales, center) = self.rgb.value.scale.unwrap_or(([1.0; 3], [0.5; 2]));
         let (distances, angle) = self.rgb.value.shift.unwrap_or(([0.0; 3], 0.0));
         let (sin, cos) = angle.to_radians().sin_cos();
-        // 固定の時間幅で移動を測るため、再生の fps や直前フレームに依存しない。
+        // スライドの前後の位置を比較し、時間モードとキーフレームの両方による速度を測る。
         let follow = self
             .rgb
             .value
             .follow
             .filter(|amount| *amount != 0.0 && rgb != 0.0)
             .map_or([0.0; 2], |amount| {
-                let before = slide(seconds - 1.0 / 240.0);
-                let after = slide(seconds + 1.0 / 240.0);
-                [
-                    (after[0] - before[0]) * 4.0 * amount,
-                    (after[1] - before[1]) * 4.0 * amount,
-                ]
+                let [before, after] = follow_samples.unwrap_or_else(|| {
+                    [
+                        seconds - FOLLOW_SAMPLE_SECONDS,
+                        seconds + FOLLOW_SAMPLE_SECONDS,
+                    ]
+                    .map(|time| self.slide_sample(time))
+                });
+                let elapsed = after.seconds - before.seconds;
+                let scale = (1.0 / (30.0 * elapsed)) as f32 * amount;
+                let a = before.offset(preview);
+                let b = after.offset(preview);
+                [(b[0] - a[0]) * scale, (b[1] - a[1]) * scale]
             });
         let (rot_sin, rot_cos) = radians.sin_cos();
         let sin_x = rot_sin * preview[0] / preview[1];
@@ -367,7 +416,7 @@ impl Settings {
         FramePlan {
             bounds,
             edge: self.edge as u32,
-            slide: slide(seconds),
+            slide: self.slide_sample(seconds).offset(preview),
             inverse_rotation: [
                 rot_cos * inverse_zoom,
                 sin_x * inverse_zoom,

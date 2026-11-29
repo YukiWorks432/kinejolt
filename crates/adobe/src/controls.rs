@@ -1,7 +1,8 @@
-use crate::ae;
+use crate::{ae, locale};
 use kinejolt_core::{
-    Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, Mode, Motion, Operator,
-    Rotation, Scale, Settings, Slide as Translation, SpatialRgb,
+    Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, FOLLOW_SAMPLE_SECONDS,
+    Mode, Motion, Operator, Rotation, Scale, Settings, Slide as Translation, SlideSample,
+    SpatialRgb,
 };
 
 #[repr(i32)]
@@ -662,9 +663,32 @@ impl Id {
     }
 }
 
-pub(crate) fn register(params: &mut ae::Parameters<Id>, jp: bool) -> Result<(), ae::Error> {
-    for spec in SPECS {
-        let name = if jp { spec.ja } else { spec.en };
+pub(crate) fn register(
+    params: &mut ae::Parameters<Id>,
+    input: ae::InData,
+) -> Result<(), ae::Error> {
+    // 日本語を表現できない文字コードでは、項目と選択肢をまとめて英語へ戻す。
+    let localized = if locale::japanese(input) {
+        SPECS
+            .iter()
+            .map(|spec| {
+                let name = locale::encode(input, spec.ja)?;
+                if name.to_bytes_with_nul().len() > 32 {
+                    return None;
+                }
+                let options = if let Kind::Menu(_, ja) = spec.kind {
+                    Some(locale::encode(input, &ja.join("|"))?)
+                } else {
+                    None
+                };
+                Some((name, options))
+            })
+            .collect::<Option<Vec<_>>>()
+    } else {
+        None
+    };
+    for (index, spec) in SPECS.iter().enumerate() {
+        let localized = localized.as_ref().map(|strings| &strings[index]);
         let (min, max, default) = spec.kind.limits();
         let mut flags = ae::ParamFlag::empty();
         if matches!(spec.kind, Kind::Menu(..) | Kind::Switch) {
@@ -674,21 +698,27 @@ pub(crate) fn register(params: &mut ae::Parameters<Id>, jp: bool) -> Result<(), 
             Ok::<_, ae::Error>(id.spec().kind.limits().2)
         })?;
         let add = |param: &mut ae::ParamDef| {
+            if let Some((name, _)) = localized {
+                let raw = &mut param.as_mut().name_do_not_use_directly;
+                raw.fill(0);
+                for (slot, byte) in raw.iter_mut().zip(name.to_bytes()) {
+                    *slot = *byte as _;
+                }
+            }
             param.set_id(spec.id as i32);
             param.set_flags(flags);
             param.set_ui_flag(ae::ParamUIFlags::INVISIBLE, invisible);
             -1
         };
         match spec.kind {
-            Kind::Menu(en, ja) => {
-                let localized = if jp { Some(popup_labels(ja)?) } else { None };
+            Kind::Menu(en, _) => {
                 let def = ae::PopupDef::setup(|popup| {
                     popup.set_options(en);
                     popup.set_default(default as i32);
                     popup.set_value(default as i32);
                 });
-                params.add_customized(spec.id, name, def, |param| {
-                    if let Some(text) = &localized {
+                params.add_customized(spec.id, spec.en, def, |param| {
+                    if let Some((_, Some(text))) = localized {
                         param.as_mut().u.pd.u.namesptr = text.as_ptr();
                     }
                     add(param)
@@ -699,7 +729,7 @@ pub(crate) fn register(params: &mut ae::Parameters<Id>, jp: bool) -> Result<(), 
                     toggle.set_default(false);
                     toggle.set_value(false);
                 });
-                params.add_customized(spec.id, name, def, add)?;
+                params.add_customized(spec.id, spec.en, def, add)?;
             }
             Kind::Integer(..) => {
                 let def = ae::SliderDef::setup(|slider| {
@@ -710,7 +740,7 @@ pub(crate) fn register(params: &mut ae::Parameters<Id>, jp: bool) -> Result<(), 
                     slider.set_default(default as i32);
                     slider.set_value(default as i32);
                 });
-                params.add_customized(spec.id, name, def, add)?;
+                params.add_customized(spec.id, spec.en, def, add)?;
             }
             Kind::Number(.., precision) | Kind::Percent(.., precision) => {
                 let def = ae::FloatSliderDef::setup(|slider| {
@@ -725,69 +755,30 @@ pub(crate) fn register(params: &mut ae::Parameters<Id>, jp: bool) -> Result<(), 
                         slider.set_display_flags(ae::ValueDisplayFlag::PERCENT);
                     }
                 });
-                params.add_customized(spec.id, name, def, add)?;
+                params.add_customized(spec.id, spec.en, def, add)?;
             }
         }
     }
     Ok(())
 }
 
-fn popup_labels(labels: &[&str]) -> Result<std::ffi::CString, ae::Error> {
-    let text = labels.join("|");
-    #[cfg(windows)]
-    let bytes = {
-        let source: Vec<u16> = text.encode_utf16().collect();
-        // 日本語版ホストで使用される、プラットフォームのマルチバイト文字列。
-        use windows_sys::Win32::Globalization::{CP_OEMCP, WideCharToMultiByte};
-        let mut bytes = vec![0_u8; source.len() * 4];
-        let len = unsafe {
-            WideCharToMultiByte(
-                CP_OEMCP,
-                0,
-                source.as_ptr(),
-                source.len() as i32,
-                bytes.as_mut_ptr(),
-                bytes.len() as i32,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-            )
-        };
-        if len == 0 {
-            return Err(ae::Error::InvalidParms);
-        }
-        bytes.truncate(len as usize);
-        bytes
-    };
-    #[cfg(target_os = "macos")]
-    let bytes = {
-        // PF のパラメーター名と同じシステムエンコードで選択肢を渡す。
-        use objc2_core_foundation::{CFRange, CFString};
-        let source = CFString::from_str(&text);
-        let encoding = CFString::system_encoding();
-        let length = source.length();
-        let size = CFString::maximum_size_for_encoding(length, encoding);
-        let mut bytes = vec![0_u8; size as usize];
-        let mut used = 0;
-        unsafe {
-            CFString::bytes(
-                &source,
-                CFRange::new(0, length),
-                encoding,
-                b'?',
-                false,
-                bytes.as_mut_ptr(),
-                size,
-                &mut used,
-            );
-        }
-        bytes.truncate(used as usize);
-        bytes
-    };
-    std::ffi::CString::new(bytes).map_err(|_| ae::Error::InvalidParms)
-}
-
 pub(crate) fn ae_value(params: &ae::Parameters<Id>, id: Id) -> Result<f64, ae::Error> {
     let param = params.get(id)?;
+    ae_param_value(&param, id)
+}
+
+pub(crate) fn ae_value_at(
+    params: &ae::Parameters<Id>,
+    id: Id,
+    time: i32,
+    step: i32,
+    scale: u32,
+) -> Result<f64, ae::Error> {
+    let param = params.get_at(id, Some(time), Some(step), Some(scale))?;
+    ae_param_value(&param, id)
+}
+
+fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
     let value = match id.spec().kind {
         Kind::Menu(..) => f64::from(param.as_popup()?.value()),
         Kind::Switch => f64::from(u8::from(param.as_checkbox()?.value())),
@@ -797,7 +788,7 @@ pub(crate) fn ae_value(params: &ae::Parameters<Id>, id: Id) -> Result<f64, ae::E
     Ok(checked(id, value))
 }
 
-pub(crate) fn checked(id: Id, raw: f64) -> f64 {
+fn checked(id: Id, raw: f64) -> f64 {
     let (min, max, default) = id.spec().kind.limits();
     if raw.is_finite() {
         raw.clamp(min, max)
@@ -806,28 +797,27 @@ pub(crate) fn checked(id: Id, raw: f64) -> f64 {
     }
 }
 
+#[cfg(all(windows, feature = "cuda"))]
+pub(crate) fn premiere_gpu_value(id: Id, raw: f64) -> f64 {
+    // VideoSegmentSuite の選択肢は 0 始まり、PF_ParamDef の選択肢は 1 始まり。
+    let value = if matches!(id.spec().kind, Kind::Menu(..)) {
+        raw + 1.0
+    } else {
+        raw
+    };
+    checked(id, value)
+}
+
 pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
     let percent = |id| v(id).map(|value| value as f32 / 100.0);
     let integer = |id| v(id).map(|value| value as i32);
     let f = |id| v(id).map(|value| value as f32);
     let active = |id| v(id).map(|value| value != 0.0);
     let amount = percent(Amount)?;
-    let selection = integer(Preset)?;
-    if let Some(mut preset) =
-        Settings::preset(selection.saturating_sub(2) as usize).filter(|_| selection >= 2)
-    {
-        preset.motion.amount = amount;
+    if let Some(preset) = preset(integer(Preset)?, amount) {
         return Ok(preset);
     }
-    let op = |enable, level, rate, seed| -> Result<Operator<()>, E> {
-        Ok(Operator {
-            enabled: active(enable)?,
-            amount: percent(level)?,
-            rate: f(rate)?,
-            seed_offset: integer(seed)?,
-            value: (),
-        })
-    };
+    let op = |enable, level, rate, seed| operator(&v, [enable, level, rate, seed]);
     let rgb = SpatialRgb {
         scale: if active(RgbScale)? {
             Some((
@@ -856,28 +846,8 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
         },
     };
     Ok(Settings {
-        motion: Motion {
-            mode: mode(integer(Mode)?),
-            amount,
-            frequency: f(Frequency)?,
-            duration: percent(Duration)?,
-            probability: percent(Probability)?,
-            attack: percent(Attack)?,
-            decay: percent(Decay)?,
-            randomness: percent(Randomness)?,
-            minimum: percent(Minimum)?,
-            sync: percent(Sync)?,
-            octaves: integer(Octaves)? as u32,
-            seed: integer(Seed)?,
-        },
-        slide: with_value(
-            op(Slide, SlideAmount, SlideRate, SlideSeed)?,
-            Translation {
-                pixels: [f(SlideX)?, f(SlideY)?],
-                direction: f(SlideDirection)?,
-                spread: f(SlideSpread)?,
-            },
-        ),
+        motion: motion(&v, amount)?,
+        slide: slide(&v)?,
         rotation: with_value(
             op(Rotate, RotateAmount, RotateRate, RotateSeed)?,
             Rotation {
@@ -922,6 +892,106 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
         seam_blur: f(SeamBlur)?,
         seam_width: f(SeamWidth)?,
     })
+}
+
+pub(crate) fn read_slide_sample<E>(
+    seconds: f64,
+    v: impl Fn(Id) -> Result<f64, E>,
+) -> Result<SlideSample, E> {
+    let amount = v(Amount)? as f32 / 100.0;
+    if let Some(preset) = preset(v(Preset)? as i32, amount) {
+        return Ok(preset.slide_sample(seconds));
+    }
+    Ok(SlideSample {
+        seconds,
+        motion: motion(&v, amount)?,
+        slide: slide(&v)?,
+    })
+}
+
+pub(crate) fn follow_sample_ticks(center: i64, scale: u64) -> [i64; 2] {
+    let offset = (scale as f64 * FOLLOW_SAMPLE_SECONDS).round().max(1.0) as i64;
+    [center.saturating_sub(offset), center.saturating_add(offset)]
+}
+
+fn preset(selection: i32, amount: f32) -> Option<Settings> {
+    let mut preset = Settings::preset(usize::try_from(selection - 2).ok()?)?;
+    preset.motion.amount = amount;
+    Some(preset)
+}
+
+fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E> {
+    let percent = |id| v(id).map(|value| value as f32 / 100.0);
+    Ok(Motion {
+        mode: mode(v(Mode)? as i32),
+        amount,
+        frequency: v(Frequency)? as f32,
+        duration: percent(Duration)?,
+        probability: percent(Probability)?,
+        attack: percent(Attack)?,
+        decay: percent(Decay)?,
+        randomness: percent(Randomness)?,
+        minimum: percent(Minimum)?,
+        sync: percent(Sync)?,
+        octaves: v(Octaves)? as u32,
+        seed: v(Seed)? as i32,
+    })
+}
+
+fn slide<E>(v: &impl Fn(Id) -> Result<f64, E>) -> Result<Operator<Translation>, E> {
+    Ok(with_value(
+        operator(v, [Slide, SlideAmount, SlideRate, SlideSeed])?,
+        Translation {
+            pixels: [v(SlideX)? as f32, v(SlideY)? as f32],
+            direction: v(SlideDirection)? as f32,
+            spread: v(SlideSpread)? as f32,
+        },
+    ))
+}
+
+fn operator<E>(
+    v: &impl Fn(Id) -> Result<f64, E>,
+    [enable, level, rate, seed]: [Id; 4],
+) -> Result<Operator<()>, E> {
+    Ok(Operator {
+        enabled: v(enable)? != 0.0,
+        amount: v(level)? as f32 / 100.0,
+        rate: v(rate)? as f32,
+        seed_offset: v(seed)? as i32,
+        value: (),
+    })
+}
+
+#[cfg(all(test, windows, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premiere_gpu_uses_the_host_popup_selection_for_the_drawn_frame() {
+        let settings = read(|id| {
+            let value = match id {
+                Preset => premiere_gpu_value(id, 0.0),
+                Mode => premiere_gpu_value(id, 4.0),
+                Edge => premiere_gpu_value(id, 3.0),
+                Slide => premiere_gpu_value(id, 1.0),
+                SlideX => premiere_gpu_value(id, 0.0),
+                SlideY => premiere_gpu_value(id, 2.0),
+                _ => id.spec().kind.limits().2,
+            };
+            Ok::<_, std::convert::Infallible>(value)
+        })
+        .unwrap();
+        let bounds = kinejolt_core::Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        let frame = settings.prepare(1.0, bounds, [1.0; 2]);
+        let source = |_, y| [y as f32, 0.0, 0.0, 1.0];
+        assert_eq!(frame.pixel(1, 1, source), [0.0; 4]);
+        assert_eq!(frame.pixel(1, 3, source), [1.0, 0.0, 0.0, 1.0]);
+    }
 }
 
 fn with_value<T>(op: Operator<()>, value: T) -> Operator<T> {

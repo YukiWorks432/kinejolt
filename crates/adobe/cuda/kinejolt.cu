@@ -16,7 +16,6 @@ struct Image {
     long long stride;
     Rect rect;
     unsigned int format;
-    unsigned int bottom_up;
 };
 
 static_assert(sizeof(FramePlan) == 128, "FramePlan ABI");
@@ -27,7 +26,8 @@ struct Pixel {
 };
 
 __device__ static char* pixel_address(const Image& image, int x, int y) {
-    long long row = image.bottom_up ? image.rect.bottom - 1 - y : y - image.rect.top;
+    // AE と Premiere Pro の GPU 画像は、どちらも矩形の上端から行を数える。
+    long long row = y - image.rect.top;
     int pixel_size = image.format == 2 ? 8 : 16;
     return reinterpret_cast<char*>(image.address) + row * image.stride
         + (long long)(x - image.rect.left) * pixel_size;

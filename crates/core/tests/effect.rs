@@ -1,4 +1,6 @@
-use kinejolt_core::{Edge, ExposureDirection, Mode, Pixel, Rect, Settings, SpatialRgb};
+use kinejolt_core::{
+    Edge, ExposureDirection, FOLLOW_SAMPLE_SECONDS, Mode, Pixel, Rect, Settings, SpatialRgb,
+};
 
 const BOUNDS: Rect = Rect {
     left: 0,
@@ -222,6 +224,34 @@ fn follow_slide_contributes_only_when_slide_moves() {
     }));
     settings.slide.enabled = false;
     assert_eq!(settings.prepare(0.1, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
+}
+
+#[test]
+fn follow_slide_sees_keyframes_in_static_mode() {
+    let mut settings = still();
+    settings.motion.amount = 0.5;
+    settings.slide.enabled = true;
+    settings.slide.value.pixels = [60.0, 0.0];
+    settings.rgb.enabled = true;
+    settings.rgb.value.follow = Some(1.0);
+    let times = [0.5 - FOLLOW_SAMPLE_SECONDS, 0.5 + FOLLOW_SAMPLE_SECONDS];
+    // 1 秒に 60 px 移動すると、30 fps 相当で 2 px。共通の強さ 50% で色は 1 px ずれる。
+    let moving = times.map(|time| {
+        let mut sample = settings.slide_sample(time);
+        sample.motion.amount = time as f32;
+        sample
+    });
+    let plan = settings.prepare_sampled(0.5, BOUNDS, FULL, Some(moving));
+    assert!((plan.rgb_offset_x[0] + 1.0).abs() < 1.0e-5);
+    assert_eq!(plan.rgb_offset_x[1], 0.0);
+    assert!((plan.rgb_offset_x[2] - 1.0).abs() < 1.0e-5);
+    let stopped = times.map(|time| settings.slide_sample(time));
+    assert_eq!(
+        settings
+            .prepare_sampled(0.5, BOUNDS, FULL, Some(stopped))
+            .rgb_offset_x,
+        [0.0; 3],
+    );
 }
 
 #[test]

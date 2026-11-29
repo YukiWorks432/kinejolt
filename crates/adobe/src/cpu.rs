@@ -1,13 +1,19 @@
-use crate::ae;
-use kinejolt_core::{FramePlan, Pixel, Rect, Settings};
+use crate::{ae, controls};
+use kinejolt_core::{FramePlan, Pixel, Rect, Settings, SlideSample};
 
 pub(crate) fn classic(
     input: ae::InData,
     source: &ae::Layer,
     output: &mut ae::Layer,
     settings: Settings,
+    params: &ae::Parameters<controls::Id>,
 ) -> Result<(), ae::Error> {
-    let plan = settings.prepare(seconds(input), rectangle(source)?, preview(input));
+    let plan = settings.prepare_sampled(
+        seconds(input),
+        rectangle(source)?,
+        preview(input),
+        follow_samples(input, &settings, params),
+    );
     render(input, source, output, plan)
 }
 
@@ -15,6 +21,7 @@ pub(crate) fn pre_render(
     input: ae::InData,
     extra: &mut ae::PreRenderExtra,
     settings: Settings,
+    params: &ae::Parameters<controls::Id>,
 ) -> Result<(), ae::Error> {
     let preview = preview(input);
     let frame = Rect {
@@ -25,10 +32,16 @@ pub(crate) fn pre_render(
     };
     let requested = extra.output_request();
     let mut request = requested;
-    // 反復や逆変換で、出力の部分矩形から離れた入力画素が必要になる。
-    request.rect = sdk_rect(frame).into();
-    request.channel_mask = ae::sys::PF_ChannelMask_ARGB as _;
-    request.preserve_rgb_of_zero_alpha = 1;
+    let time = seconds(input);
+    let samples = follow_samples(input, &settings, params);
+    let mut plan = settings.prepare_sampled(time, frame, preview, samples);
+    let identity = plan.identity();
+    if !identity {
+        // 反復や逆変換で、出力の部分矩形から離れた入力画素が必要になる。
+        request.rect = sdk_rect(frame).into();
+        request.channel_mask = ae::sys::PF_ChannelMask_ARGB as _;
+        request.preserve_rgb_of_zero_alpha = 1;
+    }
     let layer = extra.callbacks().checkout_layer(
         0,
         0,
@@ -37,28 +50,33 @@ pub(crate) fn pre_render(
         input.time_step(),
         input.time_scale(),
     )?;
-    let sdk_bounds = ae::Rect::from(layer.max_result_rect);
-    let bounds = if frame.width() > 0 && frame.height() > 0 {
-        frame
+    if identity {
+        // 前段がレイヤーの外へ描画した部分も、素通し時は入力の矩形をそのまま返す。
+        extra.set_max_result_rect(ae::Rect::from(layer.max_result_rect));
+        extra.set_result_rect(ae::Rect::from(layer.result_rect));
     } else {
-        Rect {
-            left: sdk_bounds.left,
-            top: sdk_bounds.top,
-            right: sdk_bounds.right,
-            bottom: sdk_bounds.bottom,
+        if frame.width() <= 0 || frame.height() <= 0 {
+            let sdk_bounds = ae::Rect::from(layer.max_result_rect);
+            let bounds = Rect {
+                left: sdk_bounds.left,
+                top: sdk_bounds.top,
+                right: sdk_bounds.right,
+                bottom: sdk_bounds.bottom,
+            };
+            plan = settings.prepare_sampled(time, bounds, preview, samples);
         }
-    };
-    let plan = settings.prepare(seconds(input), bounds, preview);
-    extra.set_max_result_rect(sdk_rect(bounds));
-    let requested = ae::Rect::from(requested.rect);
-    let left = requested.left.max(bounds.left);
-    let top = requested.top.max(bounds.top);
-    extra.set_result_rect(ae::Rect {
-        left,
-        top,
-        right: requested.right.min(bounds.right).max(left),
-        bottom: requested.bottom.min(bounds.bottom).max(top),
-    });
+        let bounds = plan.bounds;
+        extra.set_max_result_rect(sdk_rect(bounds));
+        let requested = ae::Rect::from(requested.rect);
+        let left = requested.left.max(bounds.left);
+        let top = requested.top.max(bounds.top);
+        extra.set_result_rect(ae::Rect {
+            left,
+            top,
+            right: requested.right.min(bounds.right).max(left),
+            bottom: requested.bottom.min(bounds.bottom).max(top),
+        });
+    }
     extra.set_pre_render_data(plan);
     Ok(())
 }
@@ -118,6 +136,43 @@ fn sdk_rect(rect: Rect) -> ae::Rect {
 
 fn seconds(input: ae::InData) -> f64 {
     f64::from(input.current_time()) / f64::from(input.time_scale().max(1))
+}
+
+fn follow_samples(
+    input: ae::InData,
+    settings: &Settings,
+    params: &ae::Parameters<controls::Id>,
+) -> Option<[SlideSample; 2]> {
+    if !settings.follows_slide() {
+        return None;
+    }
+    let scale = input.time_scale().max(1);
+    let largest = input
+        .current_time()
+        .unsigned_abs()
+        .max(input.time_step().unsigned_abs())
+        .max(1);
+    // 低い time scale のホストでも、フレーム間の小さい時刻を checkout できるようにする。
+    let factor = 240_u32
+        .div_ceil(scale)
+        .min(((i32::MAX as u32 - 1) / largest).max(1));
+    let scale = scale * factor;
+    let center = i64::from(input.current_time()) * i64::from(factor);
+    let step = input.time_step() * factor as i32;
+    Some(
+        controls::follow_sample_ticks(center, u64::from(scale)).map(|ticks| {
+            let time = ticks as f64 / f64::from(scale);
+            i32::try_from(ticks)
+                .ok()
+                .and_then(|ticks| {
+                    controls::read_slide_sample(time, |id| {
+                        controls::ae_value_at(params, id, ticks, step, scale)
+                    })
+                    .ok()
+                })
+                .unwrap_or_else(|| settings.slide_sample(time))
+        }),
+    )
 }
 
 fn preview(input: ae::InData) -> [f32; 2] {
@@ -240,11 +295,11 @@ impl Layout {
         {
             return Err(ae::Error::BadCallbackParameter);
         }
-        // Premiere のネイティブ BGRA は左下を先頭とする。
+        // PF_EffectWorld の行順は画素形式と独立し、rowbytes の符号で決まる。
         Ok(Self {
             rect,
             stride,
-            upside_down: (layer.row_bytes() < 0) ^ format.straight(),
+            upside_down: layer.row_bytes() < 0,
             format,
         })
     }

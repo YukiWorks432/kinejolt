@@ -39,7 +39,7 @@ impl AdobePluginGlobal for Plugin {
         input: ae::InData,
         _: ae::OutData,
     ) -> Result<(), ae::Error> {
-        controls::register(params, locale::japanese(input))
+        controls::register(params, input)
     }
 
     fn handle_command(
@@ -78,11 +78,11 @@ impl AdobePluginGlobal for Plugin {
                 mut out_layer,
             } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;
-                cpu::classic(input, &in_layer, &mut out_layer, settings)?;
+                cpu::classic(input, &in_layer, &mut out_layer, settings, params)?;
             }
             ae::Command::SmartPreRender { mut extra } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;
-                cpu::pre_render(input, &mut extra, settings)?;
+                cpu::pre_render(input, &mut extra, settings, params)?;
                 #[cfg(all(windows, feature = "cuda"))]
                 {
                     let possible = ae_cuda::possible(&extra);

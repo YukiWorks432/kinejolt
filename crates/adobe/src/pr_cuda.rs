@@ -127,7 +127,7 @@ unsafe extern "C" fn render(
         if tick_rate <= 0 {
             return Err(pr::Error::InvalidParms);
         }
-        let settings = controls::read(|id| {
+        let param = |id: controls::Id, time| {
             let index = id.parameter_index() as i32 - 1;
             let value = match video.param(instance.inNodeID, index, time)? {
                 pr::Param::Int8(value) => f64::from(value),
@@ -138,8 +138,16 @@ unsafe extern "C" fn render(
                 pr::Param::Float64(value) => value,
                 _ => return Err(pr::Error::InvalidParms),
             };
-            Ok(controls::checked(id, value))
-        })?;
+            Ok(controls::premiere_gpu_value(id, value))
+        };
+        let settings = controls::read(|id| param(id, time))?;
+        let follow = settings.follows_slide().then(|| {
+            controls::follow_sample_ticks(time, tick_rate as u64).map(|ticks| {
+                let seconds = ticks as f64 / tick_rate as f64;
+                controls::read_slide_sample(seconds, |id| param(id, ticks))
+                    .unwrap_or_else(|_| settings.slide_sample(seconds))
+            })
+        });
         let format = ppix.pixel_format(frame)?;
         let cuda_format = match format {
             pr::PixelFormat::GpuBgra4444_32f => cuda::Format::PrBgraF32,
@@ -161,7 +169,7 @@ unsafe extern "C" fn render(
                 1.0
             }
         });
-        let plan = settings.prepare(time as f64 / tick_rate as f64, rect, scale);
+        let plan = settings.prepare_sampled(time as f64 / tick_rate as f64, rect, scale, follow);
         let make_image = |frame| {
             cuda::Image::new(
                 gpu.gpu_ppix_data(frame)?,

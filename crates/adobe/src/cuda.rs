@@ -130,7 +130,6 @@ pub(crate) struct Image {
     stride: i64,
     rect: Rect,
     format: Format,
-    bottom_up: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<Image>() == 40);
@@ -155,13 +154,11 @@ impl Image {
         {
             return Err(Failure("CUDA frame layout", 0));
         }
-        let bottom_up = u32::from(!matches!(format, Format::AeBgraF32));
         Ok(Self {
             address: address as u64,
             stride,
             rect,
             format,
-            bottom_up,
         })
     }
 }

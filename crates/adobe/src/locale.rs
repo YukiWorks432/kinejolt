@@ -1,4 +1,5 @@
 use crate::ae;
+use std::ffi::CString;
 
 pub(crate) fn japanese(input: ae::InData) -> bool {
     if input.is_premiere() {
@@ -7,6 +8,101 @@ pub(crate) fn japanese(input: ae::InData) -> bool {
         ae::pf::suites::App::new()
             .and_then(|suite| suite.language())
             .is_ok_and(|language| language.starts_with("ja"))
+    }
+}
+
+pub(crate) fn encode(input: ae::InData, text: &str) -> Option<CString> {
+    #[cfg(windows)]
+    let bytes = {
+        use windows_sys::Win32::Globalization::{GetACP, GetOEMCP};
+        // Premiere Pro は ANSI、After Effects の従来モードは OEM を参照する。
+        let code_page = unsafe {
+            if input.is_premiere() {
+                GetACP()
+            } else {
+                GetOEMCP()
+            }
+        };
+        encode_windows(text, code_page)?
+    };
+    #[cfg(target_os = "macos")]
+    let bytes = {
+        let _ = input;
+        use objc2_core_foundation::{CFRange, CFString};
+        let source = CFString::from_str(text);
+        let encoding = CFString::system_encoding();
+        let length = source.length();
+        let size = CFString::maximum_size_for_encoding(length, encoding);
+        let mut bytes = vec![0_u8; usize::try_from(size).ok()?];
+        let mut used = 0;
+        let converted = unsafe {
+            CFString::bytes(
+                &source,
+                CFRange::new(0, length),
+                encoding,
+                0,
+                false,
+                bytes.as_mut_ptr(),
+                size,
+                &mut used,
+            )
+        };
+        if converted != length {
+            return None;
+        }
+        bytes.truncate(used as usize);
+        bytes
+    };
+    CString::new(bytes).ok()
+}
+
+#[cfg(windows)]
+fn encode_windows(text: &str, code_page: u32) -> Option<Vec<u8>> {
+    use std::ptr::null;
+    use windows_sys::Win32::Globalization::{CP_UTF8, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    if code_page == CP_UTF8 {
+        return Some(text.as_bytes().to_vec());
+    }
+    let source: Vec<u16> = text.encode_utf16().collect();
+    let mut bytes = vec![0_u8; source.len() * 4];
+    let mut lossy = 0;
+    let len = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            source.as_ptr(),
+            source.len() as i32,
+            bytes.as_mut_ptr(),
+            bytes.len() as i32,
+            null(),
+            &mut lossy,
+        )
+    };
+    if len == 0 || lossy != 0 {
+        return None;
+    }
+    bytes.truncate(len as usize);
+    Some(bytes)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::encode_windows;
+
+    #[test]
+    fn japanese_labels_require_a_lossless_code_page() {
+        const TEXT: &str = "手動|手持ち";
+        assert_eq!(
+            encode_windows(TEXT, 932).as_deref(),
+            Some(&b"\x8e\xe8\x93\xae|\x8e\xe8\x8e\x9d\x82\xbf"[..]),
+        );
+        for code_page in [437, 1252] {
+            assert_eq!(encode_windows(TEXT, code_page), None);
+        }
+        assert_eq!(
+            encode_windows(TEXT, 65001).as_deref(),
+            Some(TEXT.as_bytes())
+        );
     }
 }
 

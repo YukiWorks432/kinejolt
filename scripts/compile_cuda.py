@@ -8,8 +8,6 @@ from pathlib import Path
 
 
 def compiler_directory() -> Path:
-    if override := os.getenv("KINEJOLT_NVRTC_DIR"):
-        return Path(override).resolve()
     package = importlib.metadata.distribution("nvidia-cuda-nvrtc-cu12")
     if package.version != "12.8.93":
         raise RuntimeError("nvidia-cuda-nvrtc-cu12==12.8.93 が必要です。")
