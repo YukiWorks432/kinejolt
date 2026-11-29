@@ -1,0 +1,417 @@
+pub type Pixel = [f32; 4];
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edge {
+    #[default]
+    Unfold = 0,
+    Repeat = 1,
+    Clamp = 2,
+    Transparent = 3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// CUDA 側と共有するパラメータ配置。画像座標は左上境界を整数、画素中心を N + 0.5 とする。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FramePlan {
+    pub bounds: Rect,
+    pub edge: u32,
+    pub slide: [f32; 2],
+    pub inverse_rotation: [f32; 3],
+    pub transform_offset: [f32; 2],
+    pub rgb_center: [f32; 2],
+    pub rgb_inverse_scale: [f32; 3],
+    pub rgb_offset_x: [f32; 3],
+    pub rgb_offset_y: [f32; 3],
+    pub blur: [f32; 4],
+    pub seam_blur: [f32; 2],
+    pub seam_width: [f32; 2],
+    pub exposure: f32,
+}
+
+impl FramePlan {
+    pub fn identity(self) -> bool {
+        self.slide == [0.0; 2]
+            && self.inverse_rotation == [1.0, 0.0, 0.0]
+            && !self.separated()
+            && self.blur == [0.0; 4]
+            && !self.has_seam_blur()
+            && self.exposure == 1.0
+    }
+
+    /// 入力と出力の RGB は乗算済み。HDR の負値や 1 を超える値を保持する。
+    pub fn pixel(self, x: i32, y: i32, read: impl Fn(i32, i32) -> Pixel) -> Pixel {
+        self.pixel_with_blur(x, y, read, None)
+    }
+
+    /// フレーム描画では `blur_intermediate_bounds` の矩形に第一軸の値を保持する。
+    pub fn pixel_with_blur(
+        self,
+        x: i32,
+        y: i32,
+        read: impl Fn(i32, i32) -> Pixel,
+        intermediate: Option<(Rect, &[Pixel])>,
+    ) -> Pixel {
+        if self.identity() {
+            return read(x, y);
+        }
+        let point = self.input_point(x, y);
+        if self.separated() {
+            let mut pixel = [0.0_f32; 4];
+            // 最大アルファにそろえ、各色の移動で広がった半透明の輪郭も保持する。
+            for i in 0..3 {
+                let sample = self.filtered(self.channel_point(point, i), &read, intermediate);
+                pixel[i] = sample[i] * self.exposure;
+                pixel[3] = pixel[3].max(sample[3]);
+            }
+            pixel
+        } else {
+            let mut pixel = self.filtered(point, &read, intermediate);
+            for channel in &mut pixel[..3] {
+                *channel *= self.exposure;
+            }
+            pixel
+        }
+    }
+
+    fn input_point(self, x: i32, y: i32) -> [f32; 2] {
+        let dx = x as f32 + 0.5 - self.slide[0];
+        let dy = y as f32 + 0.5 - self.slide[1];
+        let [cos, sin_x, sin_y] = self.inverse_rotation;
+        [
+            self.transform_offset[0] + cos * dx + sin_x * dy,
+            self.transform_offset[1] - sin_y * dx + cos * dy,
+        ]
+    }
+
+    fn channel_point(self, point: [f32; 2], channel: usize) -> [f32; 2] {
+        let offsets = [self.rgb_offset_x[channel], self.rgb_offset_y[channel]];
+        std::array::from_fn(|axis| {
+            self.rgb_center[axis]
+                + (point[axis] - self.rgb_center[axis] - offsets[axis])
+                    * self.rgb_inverse_scale[channel]
+        })
+    }
+
+    /// 逆変換と第二軸のサンプルが参照する第一軸の領域。
+    pub fn blur_intermediate_bounds(self, output: Rect) -> Option<Rect> {
+        let [ax, ay, bx, by] = self.blur;
+        if self.blur_blend() == 0.0
+            || [ax, ay] == [0.0; 2]
+            || bx.hypot(by) <= 1.0
+            || self.bounds.width() <= 0
+            || self.bounds.height() <= 0
+            || output.width() <= 0
+            || output.height() <= 0
+        {
+            return None;
+        }
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        let separated = self.separated();
+        for x in [output.left, output.right - 1] {
+            for y in [output.top, output.bottom - 1] {
+                let point = self.input_point(x, y);
+                for channel in 0..if separated { 3 } else { 1 } {
+                    let p = if separated {
+                        self.channel_point(point, channel)
+                    } else {
+                        point
+                    };
+                    for axis in 0..2 {
+                        min[axis] = min[axis].min(p[axis]);
+                        max[axis] = max[axis].max(p[axis]);
+                    }
+                }
+            }
+        }
+        let axis_range = |axis: usize, start: i32, end: i32, first: f32, second: f32| {
+            // バイリニア参照と CPU/CUDA の丸め差に備えて余白を取る。
+            let left = ((min[axis] - second.abs() - 0.5).floor() as i32).saturating_sub(1);
+            let right = ((max[axis] + second.abs() - 0.5).floor() as i32).saturating_add(3);
+            if self.edge <= Edge::Repeat as u32 {
+                let period = (end - start)
+                    * if self.edge == Edge::Unfold as u32 {
+                        2
+                    } else {
+                        1
+                    };
+                if i64::from(right) - i64::from(left) >= i64::from(period) {
+                    return (start, start + period);
+                }
+                (left, right)
+            } else {
+                let halo = first.abs().ceil() as i32 + 1;
+                let low = start - halo;
+                let high = end + halo;
+                (left.clamp(low, high - 1), right.clamp(low + 1, high))
+            }
+        };
+        let (left, right) = axis_range(0, self.bounds.left, self.bounds.right, ax, bx);
+        let (top, bottom) = axis_range(1, self.bounds.top, self.bounds.bottom, ay, by);
+        Some(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    /// 第一軸のぼかしを画素中心で評価する。
+    pub fn blur_intermediate_pixel(
+        self,
+        x: i32,
+        y: i32,
+        read: &impl Fn(i32, i32) -> Pixel,
+    ) -> Pixel {
+        self.blur_first([x as f32 + 0.5, y as f32 + 0.5], read)
+    }
+
+    fn blur_first(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {
+        blur_axis(point, [self.blur[0], self.blur[1]], |point| {
+            self.seam(point, read)
+        })
+    }
+
+    fn wide_blur(
+        self,
+        point: [f32; 2],
+        read: &impl Fn(i32, i32) -> Pixel,
+        intermediate: Option<(Rect, &[Pixel])>,
+    ) -> Pixel {
+        let axis = [self.blur[2], self.blur[3]];
+        // 細いぼかしは変形後の座標で評価し、再補間による直交方向の広がりを避ける。
+        let raster_weight = (axis[0].hypot(axis[1]) - 1.0).clamp(0.0, 1.0);
+        let direct = || blur_axis(point, axis, |p| self.blur_first(p, read));
+        if raster_weight == 0.0 {
+            return direct();
+        }
+        let raster = blur_axis(point, axis, |p| {
+            interpolate(p, |x, y| match intermediate {
+                Some((rect, samples)) => self.intermediate_sample(rect, samples, x, y),
+                None => self.blur_intermediate_pixel(x, y, read),
+            })
+        });
+        if raster_weight == 1.0 {
+            raster
+        } else {
+            blend_pixels(direct(), raster, raster_weight)
+        }
+    }
+
+    fn separated(self) -> bool {
+        self.rgb_inverse_scale != [1.0; 3]
+            || self.rgb_offset_x != [0.0; 3]
+            || self.rgb_offset_y != [0.0; 3]
+    }
+
+    fn has_seam_blur(self) -> bool {
+        self.edge <= Edge::Repeat as u32
+            && ((self.seam_blur[0] > 0.0 && self.seam_width[0] > 0.0)
+                || (self.seam_blur[1] > 0.0 && self.seam_width[1] > 0.0))
+    }
+
+    fn blur_blend(self) -> f32 {
+        let [ax, ay, bx, by] = self.blur;
+        ((ax.hypot(ay).max(bx.hypot(by)) - 6.0) * 0.5).clamp(0.0, 1.0)
+    }
+
+    fn filtered(
+        self,
+        point: [f32; 2],
+        read: &impl Fn(i32, i32) -> Pixel,
+        intermediate: Option<(Rect, &[Pixel])>,
+    ) -> Pixel {
+        if self.blur == [0.0; 4] {
+            return self.seam(point, read);
+        }
+        let across = self.blur[0].abs().max(self.blur[1].abs());
+        let cross = self.blur[2].abs().max(self.blur[3].abs());
+        // アニメーション中も描画が飛ばないよう、半径6～8でサンプル方式を補間する。
+        let blend = self.blur_blend();
+        let wide = || self.wide_blur(point, read, intermediate);
+        if blend == 1.0 {
+            return wide();
+        }
+        let across_steps = across.ceil() as i32;
+        let cross_steps = cross.ceil() as i32;
+        let across_step = if across > 0.0 { across.recip() } else { 0.0 };
+        let cross_step = if cross > 0.0 { cross.recip() } else { 0.0 };
+        let mut pixel = [0.0; 4];
+        let mut total = 0.0;
+        for j in -cross_steps..=cross_steps {
+            let y = (j as f32 * cross_step).clamp(-1.0, 1.0);
+            let wy = cross + 1.0 - j.abs() as f32;
+            for i in -across_steps..=across_steps {
+                let x = (i as f32 * across_step).clamp(-1.0, 1.0);
+                let weight = (across + 1.0 - i.abs() as f32) * wy;
+                let sample = self.seam(
+                    [
+                        point[0] + x * self.blur[0] + y * self.blur[2],
+                        point[1] + x * self.blur[1] + y * self.blur[3],
+                    ],
+                    read,
+                );
+                for k in 0..4 {
+                    pixel[k] += sample[k] * weight;
+                }
+                total += weight;
+            }
+        }
+        let pixel = pixel.map(|channel| channel / total);
+        if blend == 0.0 {
+            return pixel;
+        }
+        blend_pixels(pixel, wide(), blend)
+    }
+
+    fn intermediate_sample(self, rect: Rect, pixels: &[Pixel], x: i32, y: i32) -> Pixel {
+        let map = |value: i32, start: i32, end: i32, size: i32| {
+            if (start..end).contains(&value) {
+                return i64::from(value);
+            }
+            match self.edge {
+                0 | 1 => {
+                    let period = i64::from(size) * if self.edge == 0 { 2 } else { 1 };
+                    i64::from(start) + (i64::from(value) - i64::from(start)).rem_euclid(period)
+                }
+                2 => i64::from(value.clamp(start, end - 1)),
+                _ => i64::from(value),
+            }
+        };
+        let x = map(x, rect.left, rect.right, self.bounds.width()) - i64::from(rect.left);
+        let y = map(y, rect.top, rect.bottom, self.bounds.height()) - i64::from(rect.top);
+        if x >= 0 && x < i64::from(rect.width()) && y >= 0 && y < i64::from(rect.height()) {
+            pixels[y as usize * rect.width() as usize + x as usize]
+        } else {
+            [0.0; 4]
+        }
+    }
+
+    fn seam(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {
+        let mut pixel = self.bilinear(point, read);
+        if !self.has_seam_blur() {
+            return pixel;
+        }
+        let sizes = [self.bounds.width(), self.bounds.height()];
+        let starts = [self.bounds.left, self.bounds.top];
+        for axis in 0..2 {
+            let size = sizes[axis] as f32;
+            let radius = self.seam_blur[axis];
+            let width = self.seam_width[axis];
+            if size <= 0.0 || radius == 0.0 || width == 0.0 {
+                continue;
+            }
+            let local = (point[axis] - starts[axis] as f32).rem_euclid(size);
+            let weight = (1.0 - local.min(size - local) / width).max(0.0);
+            let weight = weight * weight * (3.0 - 2.0 * weight);
+            if weight == 0.0 {
+                continue;
+            }
+            let mut left = point;
+            let mut right = point;
+            left[axis] -= radius;
+            right[axis] += radius;
+            let left = self.bilinear(left, read);
+            let right = self.bilinear(right, read);
+            for i in 0..4 {
+                pixel[i] += ((left[i] + right[i]) * 0.5 - pixel[i]) * (0.5 * weight);
+            }
+        }
+        pixel
+    }
+
+    fn bilinear(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {
+        interpolate(point, |x, y| {
+            let ix = self.map(x, self.bounds.left, self.bounds.right);
+            let iy = self.map(y, self.bounds.top, self.bounds.bottom);
+            match (ix, iy) {
+                (Some(ix), Some(iy)) => read(ix, iy),
+                _ => [0.0; 4],
+            }
+        })
+    }
+
+    fn map(self, value: i32, start: i32, end: i32) -> Option<i32> {
+        if (start..end).contains(&value) {
+            return Some(value);
+        }
+        let size = i64::from(end) - i64::from(start);
+        let i = i64::from(value) - i64::from(start);
+        if size <= 0 {
+            return None;
+        }
+        let mapped = match self.edge {
+            0 => {
+                let i = i.rem_euclid(size * 2);
+                if i < size { i } else { size * 2 - i - 1 }
+            }
+            1 => i.rem_euclid(size),
+            2 => i.clamp(0, size - 1),
+            _ => return None,
+        };
+        Some((i64::from(start) + mapped) as i32)
+    }
+}
+
+fn blur_axis(point: [f32; 2], axis: [f32; 2], read: impl Fn([f32; 2]) -> Pixel) -> Pixel {
+    let length = axis[0].hypot(axis[1]);
+    if length == 0.0 {
+        return read(point);
+    }
+    let steps = length.ceil() as i32;
+    let step = length.recip();
+    let mut pixel = [0.0; 4];
+    let mut total = 0.0;
+    for i in -steps..=steps {
+        let distance = (i as f32 * step).clamp(-1.0, 1.0);
+        let weight = (length + 1.0 - i.abs() as f32).min(1.0);
+        let sample = read([point[0] + axis[0] * distance, point[1] + axis[1] * distance]);
+        for channel in 0..4 {
+            pixel[channel] += sample[channel] * weight;
+        }
+        total += weight;
+    }
+    pixel.map(|channel| channel / total)
+}
+
+fn blend_pixels(left: Pixel, right: Pixel, amount: f32) -> Pixel {
+    std::array::from_fn(|i| left[i] + (right[i] - left[i]) * amount)
+}
+
+fn interpolate(point: [f32; 2], at: impl Fn(i32, i32) -> Pixel) -> Pixel {
+    let [x, y] = point.map(|value| value - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (u, v) = (x - x0, y - y0);
+    let (x, y) = (x0 as i32, y0 as i32);
+    let a = at(x, y);
+    if u == 0.0 && v == 0.0 {
+        return a;
+    }
+    let b = at(x.saturating_add(1), y);
+    let c = at(x, y.saturating_add(1));
+    let d = at(x.saturating_add(1), y.saturating_add(1));
+    std::array::from_fn(|i| {
+        let left = a[i] + (c[i] - a[i]) * v;
+        let right = b[i] + (d[i] - b[i]) * v;
+        left + (right - left) * u
+    })
+}
