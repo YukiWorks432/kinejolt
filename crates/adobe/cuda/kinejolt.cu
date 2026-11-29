@@ -182,16 +182,29 @@ __device__ static Pixel blur_axis(float x, float y, float dx, float dy, Read rea
     return sample;
 }
 
-__device__ static Pixel blur_first(const Image& image, const FramePlan& plan, int x, int y) {
-    return blur_axis(x + 0.5f, y + 0.5f, plan.blur[0], plan.blur[1],
+__device__ static Pixel blur_first(const Image& image, const FramePlan& plan, float x, float y) {
+    return blur_axis(x, y, plan.blur[0], plan.blur[1],
         [&](float sx, float sy) { return seam(image, plan, sx, sy); });
+}
+
+__device__ static Pixel blend_pixels(Pixel left, Pixel right, float amount) {
+    for (int c = 0; c < 4; ++c) left.channels[c] += (right.channels[c] - left.channels[c]) * amount;
+    return left;
 }
 
 __device__ static Pixel blur_second(const Image& image, const Image& intermediate,
     const FramePlan& plan, float x, float y) {
-    return blur_axis(x, y, plan.blur[2], plan.blur[3], [&](float sx, float sy) {
+    float dx = plan.blur[2], dy = plan.blur[3];
+    // 直交軸が細いときは CPU と同じ座標で直接読み、中間面へ連続的に移行する。
+    float raster_weight = fminf(fmaxf(hypotf(dx, dy) - 1.0f, 0.0f), 1.0f);
+    auto direct = [&]() {
+        return blur_axis(x, y, dx, dy,
+            [&](float sx, float sy) { return blur_first(image, plan, sx, sy); });
+    };
+    if (raster_weight == 0.0f) return direct();
+    Pixel raster = blur_axis(x, y, dx, dy, [&](float sx, float sy) {
         return interpolate(sx, sy, [&](int ix, int iy) {
-            if (!intermediate.address) return blur_first(image, plan, ix, iy);
+            if (!intermediate.address) return blur_first(image, plan, ix + 0.5f, iy + 0.5f);
             const Rect& r = intermediate.rect;
             if (plan.edge <= 1 && (ix < r.left || ix >= r.right || iy < r.top || iy >= r.bottom)) {
                 int times = plan.edge == 0 ? 2 : 1;
@@ -204,6 +217,7 @@ __device__ static Pixel blur_second(const Image& image, const Image& intermediat
             return raw_pixel(intermediate, ix, iy, false);
         });
     });
+    return raster_weight == 1.0f ? raster : blend_pixels(direct(), raster, raster_weight);
 }
 
 __device__ static Pixel filtered(const Image& image, const Image& intermediate,
@@ -234,18 +248,15 @@ __device__ static Pixel filtered(const Image& image, const Image& intermediate,
         }
     }
     for (int c = 0; c < 4; ++c) sample.channels[c] /= total;
-    if (blend != 0.0f) {
-        Pixel wide = blur_second(image, intermediate, plan, x, y);
-        for (int c = 0; c < 4; ++c) sample.channels[c] += (wide.channels[c] - sample.channels[c]) * blend;
-    }
-    return sample;
+    return blend == 0.0f ? sample
+        : blend_pixels(sample, blur_second(image, intermediate, plan, x, y), blend);
 }
 
 extern "C" __global__ void kinejolt_blur_first(Image input, Image intermediate, FramePlan plan) {
     int x = intermediate.rect.left + (int)(blockIdx.x * blockDim.x + threadIdx.x);
     int y = intermediate.rect.top + (int)(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= intermediate.rect.right || y >= intermediate.rect.bottom) return;
-    write_pixel(intermediate, x, y, blur_first(input, plan, x, y), false);
+    write_pixel(intermediate, x, y, blur_first(input, plan, x + 0.5f, y + 0.5f), false);
 }
 
 extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan plan,

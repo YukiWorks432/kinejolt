@@ -267,6 +267,51 @@ fn blur_varies_continuously_at_wide_sampling_boundaries() {
 }
 
 #[test]
+fn oblique_one_axis_blur_stays_on_axis_after_a_subpixel_slide() {
+    let mut settings = still();
+    settings.edge = Edge::Transparent;
+    settings.slide.enabled = true;
+    settings.slide.value.pixels = [0.5, 0.5];
+    settings.blur.enabled = true;
+    settings.blur.value.radius = 128.0;
+    settings.blur.value.direction = 45.0;
+    settings.blur.value.aspect = 0.0;
+    let bounds = Rect {
+        right: 321,
+        bottom: 321,
+        ..BOUNDS
+    };
+    let roi = Rect {
+        left: 157,
+        top: 160,
+        right: 164,
+        bottom: 161,
+    };
+    let line = |x, y| [f32::from(x == y), 0.0, 0.0, 1.0];
+    let scan = |cross: f32| {
+        let mut settings = settings;
+        settings.blur.value.aspect = cross / settings.blur.value.radius;
+        let plan = settings.prepare(0.0, bounds, FULL);
+        let intermediate = blur_intermediate(plan, roi, &line);
+        let prepared = intermediate
+            .as_ref()
+            .map(|(rect, samples)| (*rect, samples.as_slice()));
+        std::array::from_fn::<_, 7, _>(|index| {
+            plan.pixel_with_blur(roi.left + index as i32, roi.top, line, prepared)[0]
+        })
+    };
+    let on_axis = scan(0.0);
+    assert!(on_axis[3] > 0.4);
+    assert_eq!(on_axis[1], 0.0);
+    assert_eq!(on_axis[5], 0.0);
+    for (before, after) in [(0.0, 0.001), (0.999, 1.001), (1.999, 2.001)] {
+        for (a, b) in scan(before).into_iter().zip(scan(after)) {
+            assert!((a - b).abs() < 0.001, "cross={before}..{after}: {a} != {b}");
+        }
+    }
+}
+
+#[test]
 fn oblique_wide_blur_has_no_gaps_in_a_line_or_point_cross_section() {
     let mut settings = still();
     settings.edge = Edge::Transparent;

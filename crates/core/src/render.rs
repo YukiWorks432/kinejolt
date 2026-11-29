@@ -116,7 +116,7 @@ impl FramePlan {
         let [ax, ay, bx, by] = self.blur;
         if self.blur_blend() == 0.0
             || [ax, ay] == [0.0; 2]
-            || [bx, by] == [0.0; 2]
+            || bx.hypot(by) <= 1.0
             || self.bounds.width() <= 0
             || self.bounds.height() <= 0
             || output.width() <= 0
@@ -182,11 +182,39 @@ impl FramePlan {
         y: i32,
         read: &impl Fn(i32, i32) -> Pixel,
     ) -> Pixel {
-        blur_axis(
-            [x as f32 + 0.5, y as f32 + 0.5],
-            [self.blur[0], self.blur[1]],
-            |point| self.seam(point, read),
-        )
+        self.blur_first([x as f32 + 0.5, y as f32 + 0.5], read)
+    }
+
+    fn blur_first(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {
+        blur_axis(point, [self.blur[0], self.blur[1]], |point| {
+            self.seam(point, read)
+        })
+    }
+
+    fn wide_blur(
+        self,
+        point: [f32; 2],
+        read: &impl Fn(i32, i32) -> Pixel,
+        intermediate: Option<(Rect, &[Pixel])>,
+    ) -> Pixel {
+        let axis = [self.blur[2], self.blur[3]];
+        // 細いぼかしは変形後の座標で評価し、再補間による直交方向の広がりを避ける。
+        let raster_weight = (axis[0].hypot(axis[1]) - 1.0).clamp(0.0, 1.0);
+        let direct = || blur_axis(point, axis, |p| self.blur_first(p, read));
+        if raster_weight == 0.0 {
+            return direct();
+        }
+        let raster = blur_axis(point, axis, |p| {
+            interpolate(p, |x, y| match intermediate {
+                Some((rect, samples)) => self.intermediate_sample(rect, samples, x, y),
+                None => self.blur_intermediate_pixel(x, y, read),
+            })
+        });
+        if raster_weight == 1.0 {
+            raster
+        } else {
+            blend_pixels(direct(), raster, raster_weight)
+        }
     }
 
     fn separated(self) -> bool {
@@ -219,14 +247,7 @@ impl FramePlan {
         let cross = self.blur[2].abs().max(self.blur[3].abs());
         // アニメーション中も描画が飛ばないよう、半径6～8でサンプル方式を補間する。
         let blend = self.blur_blend();
-        let wide = || {
-            blur_axis(point, [self.blur[2], self.blur[3]], |p| {
-                interpolate(p, |x, y| match intermediate {
-                    Some((rect, samples)) => self.intermediate_sample(rect, samples, x, y),
-                    None => self.blur_intermediate_pixel(x, y, read),
-                })
-            })
-        };
+        let wide = || self.wide_blur(point, read, intermediate);
         if blend == 1.0 {
             return wide();
         }
@@ -259,8 +280,7 @@ impl FramePlan {
         if blend == 0.0 {
             return pixel;
         }
-        let wide = wide();
-        std::array::from_fn(|channel| pixel[channel] + (wide[channel] - pixel[channel]) * blend)
+        blend_pixels(pixel, wide(), blend)
     }
 
     fn intermediate_sample(self, rect: Rect, pixels: &[Pixel], x: i32, y: i32) -> Pixel {
@@ -371,6 +391,10 @@ fn blur_axis(point: [f32; 2], axis: [f32; 2], read: impl Fn([f32; 2]) -> Pixel) 
         total += weight;
     }
     pixel.map(|channel| channel / total)
+}
+
+fn blend_pixels(left: Pixel, right: Pixel, amount: f32) -> Pixel {
+    std::array::from_fn(|i| left[i] + (right[i] - left[i]) * amount)
 }
 
 fn interpolate(point: [f32; 2], at: impl Fn(i32, i32) -> Pixel) -> Pixel {
