@@ -57,19 +57,19 @@ def verify_windows(binary: Path) -> None:
         kernel.FreeLibrary(module)
 
 
-def package_macos(profile: Path, destination: Path) -> Path:
+def package_macos(library: Path, pipl_dir: Path, destination: Path) -> Path:
     bundle = destination / "Kinejolt.plugin"
     contents = bundle / "Contents"
     binary = contents / "MacOS/Kinejolt"
     resources = contents / "Resources"
     binary.parent.mkdir(parents=True, exist_ok=True)
     resources.mkdir(exist_ok=True)
-    shutil.copy2(profile / "libkinejolt_adobe.dylib", binary)
+    shutil.copy2(library, binary)
     resource = resources / "Kinejolt.rsrc"
-    shutil.copy2(profile / "kinejolt-adobe.rsrc", resource)
-    shutil.copy2(profile / "kinejolt-adobe_PkgInfo", contents / "PkgInfo")
+    shutil.copy2(pipl_dir / "kinejolt-adobe.rsrc", resource)
+    shutil.copy2(pipl_dir / "kinejolt-adobe_PkgInfo", contents / "PkgInfo")
 
-    defaults = plistlib.loads((profile / "kinejolt-adobe_Info.plist").read_bytes())
+    defaults = plistlib.loads((pipl_dir / "kinejolt-adobe_Info.plist").read_bytes())
     defaults.update(CFBundleIdentifier="com.hanayuki.kinejolt", CFBundleExecutable="Kinejolt",
                     LSMinimumSystemVersion="15.0")
     (contents / "Info.plist").write_bytes(plistlib.dumps(defaults))
@@ -92,20 +92,33 @@ def package_macos(profile: Path, destination: Path) -> Path:
 
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
-    metadata = json.loads(tool("cargo", "metadata", "--no-deps", "--locked", "--format-version=1",
-                               "--manifest-path", str(root / "Cargo.toml")))
-    profile = Path(metadata["target_directory"]) / "release"
+    if sys.platform not in ("win32", "darwin"):
+        raise RuntimeError("梱包は Windows と macOS に対応しています。")
+    windows = sys.platform == "win32"
+    command = ["cargo", "build", "--locked", "--release", "-p", "kinejolt-adobe",
+               "--message-format=json-render-diagnostics"]
+    if windows:
+        command.extend(["--features", "cuda"])
+    lines = subprocess.check_output(command, cwd=root, encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines if line.startswith("{")]
+    artifact = next(event for event in events if event["reason"] == "compiler-artifact"
+                    and event["target"]["name"] == "kinejolt_adobe"
+                    and "cdylib" in event["target"]["crate_types"])
+    suffix = ".dll" if windows else ".dylib"
+    library = next(Path(path) for path in artifact["filenames"] if Path(path).suffix == suffix)
+
     destination = root / "dist"
     destination.mkdir(exist_ok=True)
-    if sys.platform == "win32":
-        source = profile / "kinejolt_adobe.dll"
-        verify_windows(source)
+    if windows:
+        verify_windows(library)
         package = destination / "Kinejolt.aex"
-        shutil.copy2(source, package)
-    elif sys.platform == "darwin":
-        package = package_macos(profile, destination)
+        shutil.copy2(library, package)
     else:
-        raise RuntimeError("梱包は Windows と macOS に対応しています。")
+        executed = next(event for event in events if event["reason"] == "build-script-executed"
+                        and event["package_id"] == artifact["package_id"])
+        # 固定版の PiPL ビルド処理は OUT_DIR から3階層上へ補助ファイルを書き出す。
+        pipl_dir = Path(executed["out_dir"]).parents[2]
+        package = package_macos(library, pipl_dir, destination)
     print(package)
 
 

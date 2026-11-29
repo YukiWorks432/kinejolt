@@ -38,15 +38,13 @@ After Effects と Premiere Pro で、画面の移動・回転・拡縮、色収�
 
 ```powershell
 python -m pip install --only-binary=:all: --no-deps nvidia-cuda-nvrtc-cu12==12.8.93
-cargo build --locked --release -p kinejolt-adobe --features cuda
 python scripts/package.py
 ```
 
 **Apple Silicon** では Xcode Command Line Tools が必要です。
 
 ```sh
-MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release -p kinejolt-adobe
-python3 scripts/package.py
+MACOSX_DEPLOYMENT_TARGET=15.0 python3 scripts/package.py
 ```
 
 梱包すると dist に Kinejolt.aex または Kinejolt.plugin ができます。Adobe アプリを終了し、成果物を共有の MediaCore プラグインフォルダーへ配置してから起動します。

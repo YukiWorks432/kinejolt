@@ -31,7 +31,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --features cuda -- -D warnings
       - run: cargo test --locked --workspace --features cuda
-      - run: cargo build --locked --release -p kinejolt-adobe --features cuda
       - run: python scripts/package.py
 
   macos:
@@ -48,5 +47,4 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --release -p kinejolt-adobe
       - run: python3 scripts/package.py
