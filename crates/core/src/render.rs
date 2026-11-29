@@ -111,22 +111,35 @@ impl FramePlan {
         if self.blur == [0.0; 4] {
             return self.seam(point, read);
         }
+        // 半径内を画素間隔でサンプルし、大きな半径ではタップ数を制限する。
+        let across = self.blur[0].abs().max(self.blur[1].abs()).min(8.0);
+        let cross = self.blur[2].abs().max(self.blur[3].abs()).min(8.0);
+        let across_steps = across.ceil() as i32;
+        let cross_steps = cross.ceil() as i32;
+        let across_step = if across > 0.0 { across.recip() } else { 0.0 };
+        let cross_step = if cross > 0.0 { cross.recip() } else { 0.0 };
         let mut pixel = [0.0; 4];
-        for (j, wy) in [(0.0, 0.5), (-1.0, 0.25), (1.0, 0.25)] {
-            for (i, wx) in [(0.0, 0.5), (-1.0, 0.25), (1.0, 0.25)] {
+        let mut total = 0.0;
+        for j in -cross_steps..=cross_steps {
+            let y = (j as f32 * cross_step).clamp(-1.0, 1.0);
+            let wy = cross + 1.0 - j.abs() as f32;
+            for i in -across_steps..=across_steps {
+                let x = (i as f32 * across_step).clamp(-1.0, 1.0);
+                let weight = (across + 1.0 - i.abs() as f32) * wy;
                 let sample = self.seam(
                     [
-                        point[0] + i * self.blur[0] + j * self.blur[2],
-                        point[1] + i * self.blur[1] + j * self.blur[3],
+                        point[0] + x * self.blur[0] + y * self.blur[2],
+                        point[1] + x * self.blur[1] + y * self.blur[3],
                     ],
                     read,
                 );
                 for k in 0..4 {
-                    pixel[k] += sample[k] * wx * wy;
+                    pixel[k] += sample[k] * weight;
                 }
+                total += weight;
             }
         }
-        pixel
+        pixel.map(|channel| channel / total)
     }
 
     fn seam(self, point: [f32; 2], read: &impl Fn(i32, i32) -> Pixel) -> Pixel {

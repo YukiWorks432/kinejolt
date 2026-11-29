@@ -2,6 +2,7 @@ use pipl::{OutFlags, OutFlags2, PIPLType, Property, Stage};
 
 fn main() {
     let mut flags2 = OutFlags2::FloatColorAware
+        | OutFlags2::ParamGroupStartCollapsedFlag
         | OutFlags2::SupportsSmartRender
         | OutFlags2::AutomaticWideTimeInput
         | OutFlags2::SupportsThreadedRendering

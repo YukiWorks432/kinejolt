@@ -175,6 +175,34 @@ fn blur_direction_and_aspect_control_the_impulse_spread() {
 }
 
 #[test]
+fn blur_spreads_a_thin_source_through_intermediate_pixels() {
+    let mut settings = still();
+    settings.blur.enabled = true;
+    settings.blur.value.radius = 4.0;
+    settings.blur.value.aspect = 0.0;
+    let bounds = Rect {
+        right: 13,
+        bottom: 13,
+        ..BOUNDS
+    };
+    let impulse = |x, y| [f32::from((x, y) == (6, 6)), 0.0, 0.0, 1.0];
+    let horizontal = settings.prepare(0.0, bounds, FULL);
+    for x in 2..=10 {
+        assert!(horizontal.pixel(x, 6, impulse)[0] > 0.0, "x={x}");
+    }
+    assert_eq!(horizontal.pixel(1, 6, impulse)[0], 0.0);
+    assert_eq!(horizontal.pixel(6, 7, impulse)[0], 0.0);
+
+    settings.blur.value.direction = 90.0;
+    settings.blur.value.aspect = 0.5;
+    let vertical = settings.prepare(0.0, bounds, FULL);
+    assert!(vertical.pixel(6, 9, impulse)[0] > 0.0);
+    assert!(vertical.pixel(7, 7, impulse)[0] > 0.0);
+    assert_eq!(vertical.pixel(9, 6, impulse)[0], 0.0);
+    assert_eq!(vertical.pixel(6, 11, impulse)[0], 0.0);
+}
+
+#[test]
 fn exposure_direction_constrains_gain() {
     let mut settings = still();
     settings.exposure.enabled = true;
@@ -252,6 +280,52 @@ fn follow_slide_sees_keyframes_in_static_mode() {
             .rgb_offset_x,
         [0.0; 3],
     );
+}
+
+#[test]
+fn follow_slide_moves_rgb_even_when_the_rgb_event_is_idle() {
+    let mut settings = still();
+    settings.motion.mode = Mode::Burst;
+    settings.motion.duration = 0.2;
+    settings.motion.sync = 0.0;
+    settings.slide.enabled = true;
+    settings.rgb.enabled = true;
+    settings.rgb.value.shift = Some(([4.0, 0.0, -4.0], 0.0));
+    let time = (0..1200)
+        .map(|frame| f64::from(frame) / 120.0)
+        .find(|&time| {
+            let a = settings.prepare(time - FOLLOW_SAMPLE_SECONDS, BOUNDS, FULL);
+            let b = settings.prepare(time + FOLLOW_SAMPLE_SECONDS, BOUNDS, FULL);
+            settings.prepare(time, BOUNDS, FULL).rgb_offset_x == [0.0; 3]
+                && (b.slide[0] - a.slide[0]).abs() > 0.1
+        })
+        .expect("スライドだけが移動する時刻");
+    settings.rgb.value.follow = Some(1.0);
+    let offset = settings.prepare(time, BOUNDS, FULL).rgb_offset_x;
+    assert!(offset[0].abs() > 0.1);
+    assert_eq!(offset[1], 0.0);
+    assert_eq!(offset[0], -offset[2]);
+    settings.slide.enabled = false;
+    assert_eq!(settings.prepare(time, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
+}
+
+#[test]
+fn bass_hit_enlarges_the_image_and_separates_channel_scales() {
+    let settings = Settings::preset(2).expect("ベースヒット");
+    let gradient = |x, _| [x as f32, x as f32, x as f32, 1.0];
+    let flat = |_, _| [0.5, 0.5, 0.5, 1.0];
+    assert!((0..480).any(|frame| {
+        let plan = settings.prepare(f64::from(frame) / 120.0, BOUNDS, FULL);
+        let [r, g, b, _] = plan.pixel(6, 3, gradient);
+        let [left_r, left_g, left_b, _] = plan.pixel(1, 3, gradient);
+        // 拡大で左右とも中心寄りを読み、チャンネルの差は中心をまたぐと逆転する。
+        g < 5.9 && left_g > 1.1 && (r - b).abs() > 0.01 && (r - b) * (left_r - left_b) < 0.0
+    }));
+    for frame in 0..480 {
+        let plan = settings.prepare(f64::from(frame) / 120.0, BOUNDS, FULL);
+        assert!(plan.pixel(6, 3, gradient)[1] <= 6.000_001);
+        close(plan.pixel(6, 3, flat), [0.5, 0.5, 0.5, 1.0]);
+    }
 }
 
 #[test]

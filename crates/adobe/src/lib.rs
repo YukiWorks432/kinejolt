@@ -100,7 +100,11 @@ impl AdobePluginGlobal for Plugin {
             ae::Command::GpuDeviceSetdown { extra } => ae_cuda::teardown(&extra),
             #[cfg(all(windows, feature = "cuda"))]
             ae::Command::SmartRenderGpu { extra } => ae_cuda::render(input, &extra)?,
-            ae::Command::UserChangedParam { .. } | ae::Command::UpdateParamsUi => {
+            ae::Command::UserChangedParam { param_index } => {
+                controls::reset(params, param_index)?;
+                controls::visibility(params, input, self.id.get().copied())?;
+            }
+            ae::Command::UpdateParamsUi => {
                 controls::visibility(params, input, self.id.get().copied())?;
             }
             _ => {}

@@ -161,17 +161,29 @@ __device__ static Pixel filtered(const Image& image, const FramePlan& plan, floa
     if (plan.blur[0] == 0.0f && plan.blur[1] == 0.0f && plan.blur[2] == 0.0f && plan.blur[3] == 0.0f) {
         return seam(image, plan, x, y);
     }
+    // CPU と同じ重みで半径内をサンプルする。
+    float across = fminf(fmaxf(fabsf(plan.blur[0]), fabsf(plan.blur[1])), 8.0f);
+    float cross = fminf(fmaxf(fabsf(plan.blur[2]), fabsf(plan.blur[3])), 8.0f);
+    int across_steps = (int)ceilf(across);
+    int cross_steps = (int)ceilf(cross);
+    float across_step = across > 0.0f ? 1.0f / across : 0.0f;
+    float cross_step = cross > 0.0f ? 1.0f / cross : 0.0f;
     Pixel sample = {};
-    const float offset[3] = {0.0f, -1.0f, 1.0f};
-    const float weight[3] = {0.5f, 0.25f, 0.25f};
-    for (int j = 0; j < 3; ++j) {
-        for (int i = 0; i < 3; ++i) {
+    float total = 0.0f;
+    for (int j = -cross_steps; j <= cross_steps; ++j) {
+        float v = fminf(fmaxf(j * cross_step, -1.0f), 1.0f);
+        float wy = cross + 1.0f - fabsf((float)j);
+        for (int i = -across_steps; i <= across_steps; ++i) {
+            float u = fminf(fmaxf(i * across_step, -1.0f), 1.0f);
+            float weight = (across + 1.0f - fabsf((float)i)) * wy;
             Pixel tap = seam(image, plan,
-                x + offset[i] * plan.blur[0] + offset[j] * plan.blur[2],
-                y + offset[i] * plan.blur[1] + offset[j] * plan.blur[3]);
-            for (int c = 0; c < 4; ++c) sample.channels[c] += tap.channels[c] * weight[i] * weight[j];
+                x + u * plan.blur[0] + v * plan.blur[2],
+                y + u * plan.blur[1] + v * plan.blur[3]);
+            for (int c = 0; c < 4; ++c) sample.channels[c] += tap.channels[c] * weight;
+            total += weight;
         }
     }
+    for (int c = 0; c < 4; ++c) sample.channels[c] /= total;
     return sample;
 }
 

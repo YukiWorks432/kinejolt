@@ -227,9 +227,9 @@ impl Settings {
                 motion.mode = Mode::Spike;
                 motion.frequency = 2.0;
                 operators[2] = true;
-                operators[5] = true;
+                operators[3] = true;
                 settings.scale.value.grow = 0.35;
-                settings.scale.value.shrink = 0.35;
+                settings.rgb.value.scale = Some(([1.06, 1.0, 0.96], [0.5, 0.5]));
             }
             3 => {
                 motion.mode = Mode::Hold;
@@ -360,7 +360,7 @@ impl Settings {
             .rgb
             .value
             .follow
-            .filter(|amount| *amount != 0.0 && rgb != 0.0)
+            .filter(|_| self.follows_slide())
             .map_or([0.0; 2], |amount| {
                 let [before, after] = follow_samples.unwrap_or_else(|| {
                     [
@@ -370,7 +370,9 @@ impl Settings {
                     .map(|time| self.slide_sample(time))
                 });
                 let elapsed = after.seconds - before.seconds;
-                let scale = (1.0 / (30.0 * elapsed)) as f32 * amount;
+                let scale = (1.0 / (30.0 * elapsed)) as f32
+                    * amount
+                    * strength(self.rgb.enabled, self.rgb.amount);
                 let a = before.offset(preview);
                 let b = after.offset(preview);
                 [(b[0] - a[0]) * scale, (b[1] - a[1]) * scale]
@@ -426,10 +428,10 @@ impl Settings {
             rgb_center: position(center),
             rgb_inverse_scale: scales.map(|scale| (1.0 + (scale - 1.0) * rgb).max(0.01).recip()),
             rgb_offset_x: std::array::from_fn(|i| {
-                (distances[i] * cos * preview[0] + follow[0] * (i as f32 - 1.0)) * rgb
+                distances[i] * cos * preview[0] * rgb + follow[0] * (i as f32 - 1.0)
             }),
             rgb_offset_y: std::array::from_fn(|i| {
-                (distances[i] * sin * preview[1] + follow[1] * (i as f32 - 1.0)) * rgb
+                distances[i] * sin * preview[1] * rgb + follow[1] * (i as f32 - 1.0)
             }),
             blur: [
                 blur * blur_cos * preview[0],

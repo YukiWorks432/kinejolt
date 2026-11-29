@@ -77,6 +77,30 @@ pub(crate) enum Id {
     BlurDirection = 1066,
     BlurAspect = 1067,
     EvDirection = 1068,
+    TimeTopic = 1069,
+    TimeReset = 1070,
+    TimeEnd = 1071,
+    SlideTopic = 1072,
+    SlideReset = 1073,
+    SlideEnd = 1074,
+    RotationTopic = 1075,
+    RotationReset = 1076,
+    RotationEnd = 1077,
+    ScaleTopic = 1078,
+    ScaleReset = 1079,
+    ScaleEnd = 1080,
+    RgbTopic = 1081,
+    RgbReset = 1082,
+    RgbEnd = 1083,
+    BlurTopic = 1084,
+    BlurReset = 1085,
+    BlurEnd = 1086,
+    ExposureTopic = 1087,
+    ExposureReset = 1088,
+    ExposureEnd = 1089,
+    EdgeTopic = 1090,
+    EdgeReset = 1091,
+    EdgeEnd = 1092,
 }
 use Id::*;
 
@@ -87,6 +111,9 @@ enum Kind {
     Number(f64, f64, f64, i16),
     Percent(f64, f64, f64, i16),
     Integer(f64, f64, f64),
+    GroupStart,
+    GroupEnd,
+    Reset,
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +138,38 @@ struct Spec {
     ja: &'static str,
     kind: Kind,
     show: Show,
+}
+
+impl Spec {
+    const fn topic(id: Id, en: &'static str, ja: &'static str) -> Self {
+        Self {
+            id,
+            en,
+            ja,
+            kind: Kind::GroupStart,
+            show: Always,
+        }
+    }
+
+    const fn end(id: Id) -> Self {
+        Self {
+            id,
+            en: "",
+            ja: "",
+            kind: Kind::GroupEnd,
+            show: Always,
+        }
+    }
+
+    const fn reset(id: Id) -> Self {
+        Self {
+            id,
+            en: "Reset",
+            ja: "リセット",
+            kind: Kind::Reset,
+            show: Manual,
+        }
+    }
 }
 
 const MODE_EN: [&str; 5] = ["Wiggle", "Burst", "Hold", "Spike", "Static"];
@@ -162,6 +221,7 @@ const SPECS: &[Spec] = &[
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
         show: Always,
     },
+    Spec::topic(TimeTopic, "Time Settings", "時間設定"),
     Spec {
         id: Mode,
         en: "Time Mode",
@@ -239,6 +299,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
         show: Animated,
     },
+    Spec::reset(TimeReset),
+    Spec::end(TimeEnd),
+    Spec::topic(SlideTopic, "Slide", "スライド"),
     Spec {
         id: Slide,
         en: "Slide",
@@ -295,6 +358,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Number(0.0, 180.0, 0.0, 1),
         show: Rate(Slide),
     },
+    Spec::reset(SlideReset),
+    Spec::end(SlideEnd),
+    Spec::topic(RotationTopic, "Rotation", "回転"),
     Spec {
         id: Rotate,
         en: "Rotation",
@@ -344,6 +410,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
         show: Enabled(Rotate),
     },
+    Spec::reset(RotationReset),
+    Spec::end(RotationEnd),
+    Spec::topic(ScaleTopic, "Scale", "拡縮"),
     Spec {
         id: Zoom,
         en: "Scale",
@@ -400,6 +469,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Percent(-100.0, 200.0, 50.0, 1),
         show: Enabled(Zoom),
     },
+    Spec::reset(ScaleReset),
+    Spec::end(ScaleEnd),
+    Spec::topic(RgbTopic, "Chromatic Aberration", "色収差"),
     Spec {
         id: Rgb,
         en: "Chromatic Aberration",
@@ -519,6 +591,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Percent(0.0, 100.0, 50.0, 1),
         show: RgbField(Follow),
     },
+    Spec::reset(RgbReset),
+    Spec::end(RgbEnd),
+    Spec::topic(BlurTopic, "Blur", "ぼかし"),
     Spec {
         id: Blur,
         en: "Blur",
@@ -568,6 +643,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Percent(0.0, 100.0, 100.0, 1),
         show: Enabled(Blur),
     },
+    Spec::reset(BlurReset),
+    Spec::end(BlurEnd),
+    Spec::topic(ExposureTopic, "Exposure", "露出"),
     Spec {
         id: Exposure,
         en: "Exposure",
@@ -610,6 +688,9 @@ const SPECS: &[Spec] = &[
         kind: Kind::Menu(&EV_EN, &EV_JA),
         show: Enabled(Exposure),
     },
+    Spec::reset(ExposureReset),
+    Spec::end(ExposureEnd),
+    Spec::topic(EdgeTopic, "Outside Frame", "画面外の処理"),
     Spec {
         id: Edge,
         en: "Outside Frame",
@@ -631,6 +712,8 @@ const SPECS: &[Spec] = &[
         kind: Kind::Number(1.0, 256.0, 12.0, 1),
         show: Seam,
     },
+    Spec::reset(EdgeReset),
+    Spec::end(EdgeEnd),
 ];
 
 impl Kind {
@@ -641,6 +724,7 @@ impl Kind {
             Kind::Number(min, max, default, _)
             | Kind::Percent(min, max, default, _)
             | Kind::Integer(min, max, default) => (min, max, default),
+            Kind::GroupStart | Kind::GroupEnd | Kind::Reset => (0.0, 0.0, 0.0),
         }
     }
 }
@@ -672,7 +756,11 @@ pub(crate) fn register(
         SPECS
             .iter()
             .map(|spec| {
-                let name = locale::encode(input, spec.ja)?;
+                let name = if spec.ja.is_empty() {
+                    std::ffi::CString::default()
+                } else {
+                    locale::encode(input, spec.ja)?
+                };
                 if name.to_bytes_with_nul().len() > 32 {
                     return None;
                 }
@@ -690,9 +778,15 @@ pub(crate) fn register(
     for (index, spec) in SPECS.iter().enumerate() {
         let localized = localized.as_ref().map(|strings| &strings[index]);
         let (min, max, default) = spec.kind.limits();
-        let mut flags = ae::ParamFlag::empty();
-        if matches!(spec.kind, Kind::Menu(..) | Kind::Switch) {
-            flags = ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY;
+        let mut flags = match spec.kind {
+            Kind::Menu(..) | Kind::Switch | Kind::Reset => {
+                ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY
+            }
+            Kind::GroupStart => ae::ParamFlag::START_COLLAPSED,
+            _ => ae::ParamFlag::empty(),
+        };
+        if !matches!(spec.show, Always) {
+            flags |= ae::ParamFlag::SKIP_REVEAL_WHEN_UNHIDDEN;
         }
         let invisible = !shown(spec.show, |id| {
             Ok::<_, ae::Error>(id.spec().kind.limits().2)
@@ -711,6 +805,34 @@ pub(crate) fn register(
             -1
         };
         match spec.kind {
+            Kind::GroupStart | Kind::GroupEnd => {
+                let group_type = if matches!(spec.kind, Kind::GroupStart) {
+                    ae::ParamType::GroupStart
+                } else {
+                    ae::ParamType::GroupEnd
+                };
+                params.add_customized(spec.id, spec.en, ae::NullDef::new(), |param| {
+                    param.as_mut().param_type = group_type.into();
+                    add(param)
+                })?;
+                // SDK ラッパーはカスタマイズ前の型を記録するため、登録後の型に揃える。
+                params
+                    .map
+                    .get_mut(&spec.id)
+                    .ok_or(ae::Error::InvalidIndex)?
+                    .type_ = group_type;
+            }
+            Kind::Reset => {
+                let def = ae::ButtonDef::setup(|button| {
+                    button.set_label(spec.en);
+                });
+                params.add_customized(spec.id, spec.en, def, |param| {
+                    if let Some((name, _)) = localized {
+                        param.as_mut().u.button_d.u.namesptr = name.as_ptr();
+                    }
+                    add(param)
+                })?;
+            }
             Kind::Menu(en, _) => {
                 let def = ae::PopupDef::setup(|popup| {
                     popup.set_options(en);
@@ -784,6 +906,7 @@ fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
         Kind::Switch => f64::from(u8::from(param.as_checkbox()?.value())),
         Kind::Integer(..) => f64::from(param.as_slider()?.value()),
         Kind::Number(..) | Kind::Percent(..) => param.as_float_slider()?.value(),
+        Kind::GroupStart | Kind::GroupEnd | Kind::Reset => return Err(ae::Error::InvalidParms),
     };
     Ok(checked(id, value))
 }
@@ -1031,6 +1154,113 @@ fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
         RgbField(switch) => v(Rgb)? != 0.0 && v(switch)? != 0.0,
         Seam => v(Edge)? <= 2.0,
     })
+}
+
+fn reset_fields(parameter_index: usize) -> Option<&'static [Spec]> {
+    let index = parameter_index.checked_sub(1)?;
+    if !matches!(SPECS.get(index)?.kind, Kind::Reset) {
+        return None;
+    }
+    let before = &SPECS[..index];
+    let start = before
+        .iter()
+        .rposition(|spec| matches!(spec.kind, Kind::GroupStart))?;
+    Some(&before[start + 1..])
+}
+
+#[cfg(test)]
+#[test]
+fn slide_reset_updates_only_the_current_values_in_its_group() {
+    use std::collections::HashMap;
+
+    let mut raw = vec![unsafe { std::mem::zeroed::<ae::sys::PF_ParamDef>() }; SPECS.len() + 1];
+    let mut map = HashMap::new();
+    let mut reset_index = 0;
+    for (i, spec) in SPECS.iter().enumerate() {
+        let index = i + 1;
+        if spec.id == SlideReset {
+            reset_index = index;
+        }
+        let type_ = match spec.kind {
+            Kind::Menu(..) => {
+                raw[index].u.pd.value = 1;
+                ae::ParamType::PopUp
+            }
+            Kind::Switch => {
+                raw[index].u.bd.value = 1;
+                ae::ParamType::CheckBox
+            }
+            Kind::Integer(..) => {
+                raw[index].u.sd.value = 42;
+                ae::ParamType::Slider
+            }
+            Kind::Number(..) | Kind::Percent(..) => {
+                raw[index].u.fs_d.value = 42.0;
+                ae::ParamType::FloatSlider
+            }
+            _ => continue,
+        };
+        raw[index].param_type = type_.into();
+        map.insert(spec.id, ae::ParamMapInfo { index, type_ });
+    }
+    let ptrs: Vec<_> = raw.iter_mut().map(std::ptr::from_mut).collect();
+    let input = unsafe { std::mem::zeroed::<ae::sys::PF_InData>() };
+    let mut params = ae::Parameters::with_params(&input, &ptrs, Some(&map), ptrs.len());
+    reset(&mut params, reset_index).unwrap();
+
+    for (id, default) in [
+        (Slide, 0.0),
+        (SlideAmount, 100.0),
+        (SlideRate, 1.0),
+        (SlideSeed, 0.0),
+        (SlideX, 36.0),
+        (SlideY, 22.0),
+        (SlideDirection, 0.0),
+        (SlideSpread, 0.0),
+    ] {
+        assert_eq!(ae_value(&params, id).unwrap(), default);
+        let flags = unsafe { params.get(id).unwrap().as_ref().uu.change_flags };
+        assert_eq!(flags, ae::ChangeFlag::CHANGED_VALUE.bits());
+    }
+    for (id, value) in [(Preset, 1.0), (Amount, 42.0), (Degrees, 42.0)] {
+        assert_eq!(ae_value(&params, id).unwrap(), value);
+        let flags = unsafe { params.get(id).unwrap().as_ref().uu.change_flags };
+        assert_eq!(flags, 0);
+    }
+}
+
+pub(crate) fn reset(
+    params: &mut ae::Parameters<Id>,
+    parameter_index: usize,
+) -> Result<(), ae::Error> {
+    let Some(fields) = reset_fields(parameter_index) else {
+        return Ok(());
+    };
+    if ae_value(params, Preset)? != 1.0 {
+        return Ok(());
+    }
+    for spec in fields {
+        let mut param = params.get_mut(spec.id)?;
+        let (_, _, default) = spec.kind.limits();
+        match spec.kind {
+            Kind::Menu(..) => {
+                param.as_popup_mut()?.set_value(default as i32);
+            }
+            Kind::Switch => {
+                param.as_checkbox_mut()?.set_value(default != 0.0);
+            }
+            Kind::Integer(..) => {
+                param.as_slider_mut()?.set_value(default as i32);
+            }
+            Kind::Number(..) | Kind::Percent(..) => {
+                param.as_float_slider_mut()?.set_value(default);
+            }
+            Kind::GroupStart | Kind::GroupEnd | Kind::Reset => unreachable!(),
+        }
+        // ホストに現在時刻の値だけを反映させ、他時刻のキーや式には触れない。
+        param.set_value_changed();
+    }
+    Ok(())
 }
 
 pub(crate) fn visibility(
