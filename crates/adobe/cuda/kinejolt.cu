@@ -65,7 +65,12 @@ __device__ static void write_pixel(const Image& image, int x, int y, Pixel sampl
         int index = i == 3 ? 3 : 2 - i;
         if (image.format == 2) {
             unsigned short half;
-            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(half) : "f"(sample.channels[i]));
+            float value = sample.channels[i];
+            // 露出が半精度の表現域を超えた場合、有限値のまま格納する。
+            if (unpremultiply && i < 3 && isfinite(value)) {
+                value = fminf(65504.0f, fmaxf(-65504.0f, value));
+            }
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(half) : "f"(value));
             reinterpret_cast<unsigned short*>(address)[index] = half;
         } else {
             reinterpret_cast<float*>(address)[index] = sample.channels[i];
