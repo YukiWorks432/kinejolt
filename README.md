@@ -52,7 +52,7 @@ After Effects と Premiere Pro で、画面の移動・回転・拡縮、色収�
 Adobe アプリを終了し、展開したプラグインを共有の MediaCore プラグインフォルダーへ配置してから起動します。
 
 - Windows の既定パスは C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore です。
-- macOS の既定パスは /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore です。バンドルにはアドホック署名が付きます。
+- macOS の既定パスは /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore です。配布バンドルはアドホック署名付きで、Apple の公証は受けていません。ダウンロードしたプラグインが隔離されて読み込みが止まった場合は、信頼できる配布元から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で対象のプラグインを個別に許可します。 [Apple のプラグイン公証ガイド](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution#notarize-plug-ins)
 
 ### ソースからのビルド
 
