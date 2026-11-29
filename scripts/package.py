@@ -1,5 +1,6 @@
 """現在のホスト向けに、検証済みのプラグイン形式へ梱包する。"""
 
+import argparse
 import ctypes
 import json
 import os
@@ -95,11 +96,23 @@ def package_macos(library: Path, pipl_dir: Path, destination: Path) -> Path:
     return bundle
 
 
-def archive_package(package: Path, root: Path, platform: str) -> Path:
+def archive_package(package: Path, root: Path, windows: bool) -> Path:
+    target = "x86_64-pc-windows-msvc" if windows else "aarch64-apple-darwin"
+    notices = package.parent / "THIRD-PARTY-LICENSES.txt"
+    command = ["cargo", "about", "generate", "--locked", "--fail", "--target", target,
+               "--manifest-path", "crates/adobe/Cargo.toml", "--config", "scripts/about.toml",
+               "--output-file", str(notices)]
+    if windows:
+        command.extend(["--features", "cuda"])
+    subprocess.run([*command, "scripts/about.hbs"], cwd=root, check=True)
+
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=root, text=True)
+    rust_copyright = Path(sysroot.strip()) / "share/doc/rust/COPYRIGHT-library.html"
+    platform = "windows-x64" if windows else "macos-arm64"
     archive = package.parent / f"Kinejolt-{platform}.zip"
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as output:
-        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-            output.write(root / name, name)
+        for license_file in (root / "LICENSE-MIT", root / "LICENSE-APACHE", notices, rust_copyright):
+            output.write(license_file, license_file.name)
         output.write(package, package.name)
         if package.is_dir():
             for member in sorted(package.rglob("*")):
@@ -108,6 +121,9 @@ def archive_package(package: Path, root: Path, platform: str) -> Path:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--release", action="store_true", help="ライセンス告知入りの配布 ZIP も作ります。")
+    args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     if sys.platform not in ("win32", "darwin"):
         raise RuntimeError("梱包は Windows と macOS に対応しています。")
@@ -137,7 +153,8 @@ def main() -> None:
         pipl_dir = Path(executed["out_dir"]).parents[2]
         package = package_macos(library, pipl_dir, destination)
     print(package)
-    print(archive_package(package, root, "windows-x64" if windows else "macos-arm64"))
+    if args.release:
+        print(archive_package(package, root, windows))
 
 
 if __name__ == "__main__":

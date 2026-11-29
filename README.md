@@ -73,7 +73,7 @@ python scripts/package.py
 MACOSX_DEPLOYMENT_TARGET=15.0 python3 scripts/package.py
 ```
 
-梱包すると dist にプラグインと配布用 ZIP ができます。
+梱包すると `dist` にプラグインができます。配布用 ZIP も作る場合は、`cargo-about` 0.9.3 を `PATH` に追加し、梱包コマンドに `--release` を付けます。ZIP にはプラグインのライセンスと、依存クレート・Rust 標準ライブラリのライセンス告知が入ります。 [cargo-about のダウンロード](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3)
 
 ### 新しいバージョンの配布
 
