@@ -25,9 +25,9 @@ fn main() {
             minor: 28,
         },
         Property::AE_Effect_Version {
-            version: 0,
-            subversion: 1,
-            bugversion: 0,
+            version: env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
+            subversion: env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
+            bugversion: env!("CARGO_PKG_VERSION_PATCH").parse().unwrap(),
             stage: Stage::Develop,
             build: 0,
         },
