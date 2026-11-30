@@ -19,7 +19,7 @@ pub(crate) enum Id {
     Randomness = 1008,
     Minimum = 1009,
     Sync = 1010,
-    Octaves = 1011,
+    LegacyOctaves = 1011,
     Seed = 1012,
     SlideAmount = 1014,
     SlideRate = 1015,
@@ -96,6 +96,7 @@ pub(crate) enum Id {
     EdgeEnd = 1092,
     RgbScaleEnd = 1093,
     RgbShiftEnd = 1094,
+    Octaves = 1095,
 }
 use Id::*;
 
@@ -118,8 +119,9 @@ enum Show {
     Events,
     Impulses,
     Seam,
+    Never,
 }
-use Show::{Always, Animated, Events, Impulses, Seam, Wiggle};
+use Show::{Always, Animated, Events, Impulses, Never, Seam, Wiggle};
 
 #[derive(Clone, Copy)]
 struct Spec {
@@ -136,6 +138,7 @@ impl Spec {
             Amount | SlideAmount | RotateAmount | ZoomAmount | RgbAmount | BlurAmount
             | EvAmount => (0.0, 200.0),
             Frequency => (0.05, 60.0),
+            Octaves => (0.0, 4.0),
             Duration => (1.0, 100.0),
             SlideRate | RotateRate | ZoomRate | RgbRate | BlurRate | EvRate => (0.01, 32.0),
             Seed | SlideSeed | RotateSeed | ZoomSeed | RgbSeed | BlurSeed | EvSeed => {
@@ -216,7 +219,7 @@ const EDGE_JA: [&str; 4] = ["鏡面反復", "反復", "端を延長", "透明"];
 const EV_EN: [&str; 3] = ["Both", "Brighten", "Darken"];
 const EV_JA: [&str; 3] = ["明暗両方", "明るく", "暗く"];
 const OCTAVES: [&str; 4] = ["1", "2", "3", "4"];
-const PRESET_EN: [&str; 11] = [
+const PRESET_EN: [&str; 9] = [
     "Choose a preset",
     "Handheld",
     "Punch",
@@ -224,12 +227,10 @@ const PRESET_EN: [&str; 11] = [
     "RGB Glitch",
     "Film Jitter",
     "Earthquake",
-    "Micro Shake",
     "Chromatic Lens",
-    "Dream Pulse",
     "Strobe",
 ];
-const PRESET_JA: [&str; 11] = [
+const PRESET_JA: [&str; 9] = [
     "プリセットを選択",
     "手持ち",
     "パンチ",
@@ -237,9 +238,7 @@ const PRESET_JA: [&str; 11] = [
     "RGB グリッチ",
     "フィルムの揺れ",
     "地震",
-    "微振動",
     "レンズの色収差",
-    "ドリームパルス",
     "ストロボ",
 ];
 
@@ -323,10 +322,17 @@ const SPECS: &[Spec] = &[
         show: Animated,
     },
     Spec {
+        id: LegacyOctaves,
+        en: "Legacy Octaves",
+        ja: "旧オクターブ数",
+        kind: Kind::Menu(&OCTAVES, &OCTAVES),
+        show: Never,
+    },
+    Spec {
         id: Octaves,
         en: "Octaves",
         ja: "オクターブ数",
-        kind: Kind::Menu(&OCTAVES, &OCTAVES),
+        kind: Kind::Integer(1.0, 4.0, 2.0),
         show: Wiggle,
     },
     Spec {
@@ -776,8 +782,11 @@ pub(crate) fn register(
             Kind::GroupStart { collapsed: true } => ae::ParamFlag::START_COLLAPSED,
             _ => ae::ParamFlag::empty(),
         };
-        if !matches!(spec.show, Always) {
+        if !matches!(spec.show, Always | Never) {
             flags |= ae::ParamFlag::SKIP_REVEAL_WHEN_UNHIDDEN;
+        }
+        if spec.id == Octaves {
+            flags |= ae::ParamFlag::CANNOT_INTERP | ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
         }
         let invisible = !shown(spec.show, |id| {
             Ok::<_, ae::Error>(id.spec().initial_value())
@@ -844,7 +853,12 @@ pub(crate) fn register(
                     slider.set_valid_min(min as i32);
                     slider.set_valid_max(max as i32);
                     slider.set_default(default as i32);
-                    slider.set_value(default as i32);
+                    // 旧プロジェクトに追加されるスライダーでは 0 が旧値の参照を表す。
+                    slider.set_value(if spec.id == Octaves {
+                        0
+                    } else {
+                        default as i32
+                    });
                 });
                 params.add_customized(spec.id, spec.en, def, add)?;
             }
@@ -1005,6 +1019,10 @@ pub(crate) fn follow_sample_ticks(center: i64, scale: u64) -> [i64; 2] {
 
 fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E> {
     let percent = |id| v(id).map(|value| value as f32 / 100.0);
+    let octaves = match v(Octaves)? as u32 {
+        0 => v(LegacyOctaves)? as u32,
+        value => value,
+    };
     Ok(Motion {
         mode: mode(v(Mode)? as i32),
         amount,
@@ -1016,7 +1034,7 @@ fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E
         randomness: percent(Randomness)?,
         minimum: percent(Minimum)?,
         sync: percent(Sync)?,
-        octaves: v(Octaves)? as u32,
+        octaves,
         seed: v(Seed)? as i32,
     })
 }
@@ -1057,19 +1075,15 @@ fn mode(value: i32) -> Mode {
 }
 
 fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
-    if matches!(show, Always) {
-        return Ok(true);
-    }
-    if matches!(show, Seam) {
-        return Ok(v(Edge)? <= 2.0);
-    }
-    let mode = mode(v(Mode)? as i32);
+    let time_mode = || v(Mode).map(|value| mode(value as i32));
     Ok(match show {
-        Animated => mode != Mode::Static,
-        Wiggle => mode == Mode::Wiggle,
-        Events => matches!(mode, Mode::Burst | Mode::Hold | Mode::Spike),
-        Impulses => matches!(mode, Mode::Burst | Mode::Spike),
-        Always | Seam => unreachable!(),
+        Always => true,
+        Never => false,
+        Seam => v(Edge)? <= 2.0,
+        Animated => time_mode()? != Mode::Static,
+        Wiggle => time_mode()? == Mode::Wiggle,
+        Events => matches!(time_mode()?, Mode::Burst | Mode::Hold | Mode::Spike),
+        Impulses => matches!(time_mode()?, Mode::Burst | Mode::Spike),
     })
 }
 
@@ -1091,6 +1105,7 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
         2 => &[
             (Mode, 1.0),
             (Frequency, 1.7),
+            (Octaves, 4.0),
             (Randomness, 55.0),
             (Sync, 65.0),
             (SlideX, 12.0),
@@ -1159,26 +1174,8 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (SlideY, 42.0),
             (Degrees, 8.0),
         ],
-        8 => &[
-            (Mode, 1.0),
-            (Frequency, 14.0),
-            (SlideX, 1.8),
-            (SlideY, 1.2),
-            (Degrees, 0.2),
-        ],
-        9 => &[(RedScale, 101.2), (BlueScale, 98.8)],
-        10 => &[
-            (Mode, 1.0),
-            (Frequency, 0.32),
-            (Octaves, 1.0),
-            (Randomness, 45.0),
-            (Minimum, 40.0),
-            (Sync, 100.0),
-            (ZoomSize, 14.0),
-            (ZoomShrink, 8.0),
-            (BlurSize, 11.0),
-        ],
-        11 => &[
+        8 => &[(RedScale, 101.2), (BlueScale, 98.8)],
+        9 => &[
             (Mode, 4.0),
             (Frequency, 6.0),
             (Duration, 60.0),
@@ -1194,10 +1191,12 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
 }
 
 fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Result<(), ae::Error> {
-    if matches!(
-        spec.kind,
-        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset
-    ) {
+    if spec.id == LegacyOctaves
+        || matches!(
+            spec.kind,
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset
+        )
+    {
         return Ok(());
     }
     let mut param = params.get_mut(spec.id)?;
@@ -1336,14 +1335,27 @@ mod tests {
         test(&mut params);
     }
 
-    fn select_preset(params: &mut ae::Parameters<Id>, selection: i32) {
+    fn set_menu(params: &mut ae::Parameters<Id>, id: Id, selection: i32) {
         params
-            .get_mut(Preset)
+            .get_mut(id)
             .unwrap()
             .as_popup_mut()
             .unwrap()
             .set_value(selection);
+    }
+
+    fn select_preset(params: &mut ae::Parameters<Id>, selection: i32) {
+        set_menu(params, Preset, selection);
         parameter_changed(params, Preset.parameter_index()).unwrap();
+    }
+
+    fn set_slider(params: &mut ae::Parameters<Id>, id: Id, value: i32) {
+        params
+            .get_mut(id)
+            .unwrap()
+            .as_slider_mut()
+            .unwrap()
+            .set_value(value);
     }
 
     fn set_float(params: &mut ae::Parameters<Id>, id: Id, value: f64) {
@@ -1421,7 +1433,7 @@ mod tests {
     #[test]
     fn rgb_reset_neutralizes_scale_shift_and_follow_together() {
         with_params(|params| {
-            select_preset(params, 9);
+            select_preset(params, 8);
             set_float(params, RedShift, -4.0);
             set_float(params, FollowStrength, 70.0);
             assert!(
@@ -1439,7 +1451,22 @@ mod tests {
     #[test]
     fn presets_render_distinct_motion_and_color_behaviors() {
         with_params(|params| {
-            let frames: [Vec<_>; 10] = std::array::from_fn(|index| {
+            let names = [
+                "Handheld",
+                "Punch",
+                "Bass Hit",
+                "RGB Glitch",
+                "Film Jitter",
+                "Earthquake",
+                "Chromatic Lens",
+                "Strobe",
+            ];
+            let menu = match Preset.spec().kind {
+                Kind::Menu(en, _) => en,
+                _ => unreachable!(),
+            };
+            assert_eq!(&menu[1..], &names);
+            let frames: [Vec<_>; 8] = std::array::from_fn(|index| {
                 select_preset(params, index as i32 + 2);
                 let settings = read_params(params);
                 (0..1440)
@@ -1452,25 +1479,13 @@ mod tests {
                     "プリセット {index} が中立"
                 );
             }
-            let [
-                handheld,
-                punch,
-                bass,
-                glitch,
-                film,
-                quake,
-                micro,
-                lens,
-                dream,
-                strobe,
-            ] = &frames;
+            let [handheld, punch, bass, glitch, film, quake, lens, strobe] = &frames;
             let peak_slide = |plans: &[kinejolt_core::FramePlan]| {
                 plans
                     .iter()
                     .map(|p| p.slide[0].hypot(p.slide[1]))
                     .fold(0.0, f32::max)
             };
-            assert!(peak_slide(micro) < peak_slide(handheld));
             assert!(peak_slide(handheld) < peak_slide(quake));
             for bursts in [punch, glitch] {
                 assert!(bursts.iter().filter(|p| p.identity()).count() > bursts.len() / 2);
@@ -1492,14 +1507,58 @@ mod tests {
                 lens.iter()
                     .all(|p| p.slide == [0.0; 2] && p.rgb_offset_x == [0.0; 3])
             );
-            assert!(dream.iter().any(|p| p.inverse_rotation[0] < 0.99));
-            assert!(dream.iter().any(|p| p.inverse_rotation[0] > 1.01));
-            assert!(dream.iter().any(|p| p.blur != [0.0; 4]));
-            assert!(dream.iter().all(|p| p.exposure == 1.0));
             assert!(strobe.iter().all(|p| p.slide == [0.0; 2]));
             assert!(strobe.iter().any(|p| p.exposure > 1.1));
             assert!(strobe.iter().any(|p| p.exposure < 0.9));
         });
+    }
+
+    #[test]
+    fn octave_slider_uses_legacy_value_only_for_unmigrated_projects() {
+        with_params(|params| {
+            set_float(params, SlideX, 48.0);
+            set_menu(params, LegacyOctaves, 4);
+            set_slider(params, Octaves, 0);
+            let motion = |params: &ae::Parameters<Id>| {
+                read_params(params).prepare(0.17, BOUNDS, [1.0; 2]).slide
+            };
+            let saved_slide = motion(params);
+
+            set_slider(params, Octaves, 4);
+            assert_eq!(motion(params), saved_slide);
+            set_slider(params, Octaves, 1);
+            assert_ne!(motion(params), saved_slide);
+
+            select_preset(params, 2);
+            assert_eq!(ae_value(params, Octaves).unwrap(), 4.0);
+            assert_eq!(ae_value(params, LegacyOctaves).unwrap(), 4.0);
+
+            parameter_changed(params, TimeReset.parameter_index()).unwrap();
+            set_menu(params, Mode, 1);
+            assert_eq!(ae_value(params, Octaves).unwrap(), 2.0);
+            assert_eq!(ae_value(params, LegacyOctaves).unwrap(), 4.0);
+            assert_eq!(read_params(params).motion.octaves, 2);
+        });
+    }
+
+    #[cfg(all(windows, feature = "cuda"))]
+    #[test]
+    fn premiere_gpu_distinguishes_saved_octave_choices_from_slider_values() {
+        let read_octaves = |slider| {
+            read(|id| {
+                let value = match id {
+                    Octaves => premiere_gpu_value(id, slider),
+                    LegacyOctaves => premiere_gpu_value(id, 3.0),
+                    _ => id.spec().initial_value(),
+                };
+                Ok::<_, std::convert::Infallible>(value)
+            })
+            .unwrap()
+            .motion
+            .octaves
+        };
+        assert_eq!(read_octaves(0.0), 4);
+        assert_eq!(read_octaves(1.0), 1);
     }
 
     #[test]
