@@ -144,23 +144,24 @@ pub(crate) fn event(
 const TRACE_STEPS: u32 = 512;
 
 fn shape_points(motion: Motion) -> impl Iterator<Item = (f32, f32)> {
-    std::iter::once((0.0, 0.0))
-        .chain((0..=TRACE_STEPS).map(move |step| {
+    (0..=TRACE_STEPS)
+        .map(move |step| {
             let fraction = step as f32 / TRACE_STEPS as f32;
             let amplitude = motion
                 .event_envelope(fraction.min(1.0_f32.next_down()))
                 .unwrap_or(0.0);
             (fraction * motion.duration, amplitude)
-        }))
+        })
         .chain([(motion.duration, 0.0), (1.0, 0.0)])
 }
 
 fn timing_samples(settings: Settings, start: f64) -> (f64, impl Iterator<Item = [f32; 2]>) {
     let motion = settings.motion;
-    let rate = if motion.sync == 1.0 {
-        1.0
-    } else {
-        settings.slide.rate.max(settings.scale.rate).max(1.0)
+    let independent_rate = settings.slide.rate.max(settings.scale.rate);
+    let rate = match motion.sync {
+        0.0 => independent_rate,
+        1.0 => 1.0,
+        _ => independent_rate.max(1.0),
     };
     let frequency = f64::from(motion.frequency) * f64::from(rate);
     let span = if motion.mode == Mode::Static {
@@ -403,10 +404,19 @@ mod tests {
         settings.slide.rate = 16.0;
         settings.scale.rate = 16.0;
         // 2秒を512等分する方法では、256 Hzの1周期につき常に同じ位相を外す。
-        let (_, points) = timing_samples(settings, 0.0);
-        let present = points.fold([false; 2], |[slide, scale], values| {
-            [slide || values[0] != 0.0, scale || values[1] != 0.0]
-        });
-        assert_eq!(present, [true; 2]);
+        for (frequency, rate) in [(16.0, 16.0), (60.0, 0.01)] {
+            settings.motion.frequency = frequency;
+            settings.slide.rate = rate;
+            settings.scale.rate = rate;
+            let (span, points) = timing_samples(settings, 0.0);
+            if rate == 0.01 {
+                // 非同期で個別倍率が両方0.01なら、60 Hzではなく0.6 Hzを基準に表示する。
+                assert_eq!(span, 2.0);
+            }
+            let present = points.fold([false; 2], |[slide, scale], values| {
+                [slide || values[0] != 0.0, scale || values[1] != 0.0]
+            });
+            assert_eq!(present, [true; 2]);
+        }
     }
 }
