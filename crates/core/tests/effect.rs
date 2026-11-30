@@ -1,5 +1,5 @@
 use kinejolt_core::{
-    Edge, ExposureDirection, FOLLOW_SAMPLE_SECONDS, FramePlan, Mode, Pixel, Rect, Settings,
+    Edge, ExposureDirection, FOLLOW_SAMPLE_SECONDS, FramePlan, Mode, Motion, Pixel, Rect, Settings,
     SlideDistance, SpatialRgb,
 };
 
@@ -20,6 +20,55 @@ fn still() -> Settings {
 fn close(actual: Pixel, expected: Pixel) {
     for (actual, expected) in actual.into_iter().zip(expected) {
         assert!((actual - expected).abs() < 1.0e-6, "{actual} != {expected}");
+    }
+}
+
+#[test]
+fn event_shape_preserves_overlap_and_pulse_limits() {
+    let mut motion = Motion {
+        mode: Mode::Burst,
+        attack: 1.0,
+        decay: 1.0,
+        ..Motion::default()
+    };
+    // 中点では立ち上がりと減衰がそれぞれ半分。時間の合計が100%を超えても両方を適用する。
+    assert_eq!(motion.event_envelope(0.5), Some(0.25));
+    assert_eq!(motion.event_envelope(1.0), None);
+    motion.mode = Mode::Hold;
+    assert_eq!(motion.event_envelope(0.99), Some(1.0));
+    motion.mode = Mode::Spike;
+    motion.attack = 0.0;
+    motion.decay = 0.0;
+    assert_eq!(motion.event_envelope(0.2), Some(0.0));
+    motion.mode = Mode::Wiggle;
+    assert_eq!(motion.event_envelope(0.5), None);
+}
+
+#[test]
+fn plotted_signals_match_the_horizontal_shift_and_zoom_in_rendering() {
+    let mut settings = Settings::default();
+    settings.slide.value.distance = SlideDistance::Pixels([100.0, 0.0]);
+    settings.slide.rate = 0.7;
+    settings.slide.seed_offset = 9;
+    settings.scale.value.grow = 0.5;
+    settings.scale.value.shrink = 0.5;
+    settings.scale.rate = 2.0;
+    settings.scale.seed_offset = -31;
+    for sync in [0.0, 0.4, 1.0] {
+        settings.motion.sync = sync;
+        for seconds in [0.19, 0.59, 1.2] {
+            let [slide, scale] = settings.time_signals(seconds);
+            let frame = settings.prepare(seconds, BOUNDS, FULL);
+            close(
+                [slide, scale, 0.0, 0.0],
+                [
+                    frame.slide[0] / 100.0,
+                    (frame.inverse_rotation[0].recip() - 1.0) / 0.5,
+                    0.0,
+                    0.0,
+                ],
+            );
+        }
     }
 }
 

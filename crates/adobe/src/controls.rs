@@ -100,6 +100,7 @@ pub(crate) enum Id {
     SlideUnit = 1096,
     SlidePercentX = 1097,
     SlidePercentY = 1098,
+    TimeGraph = 1099,
 }
 use Id::*;
 
@@ -112,6 +113,7 @@ enum Kind {
     GroupStart { collapsed: bool },
     GroupEnd,
     Reset,
+    Graph,
 }
 
 #[derive(Clone, Copy)]
@@ -347,6 +349,13 @@ const SPECS: &[Spec] = &[
         ja: "シード",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
         show: Animated,
+    },
+    Spec {
+        id: TimeGraph,
+        en: "Time Graph",
+        ja: "時間グラフ",
+        kind: Kind::Graph,
+        show: Always,
     },
     Spec::reset(TimeReset),
     Spec::end(TimeEnd),
@@ -746,7 +755,7 @@ impl Kind {
             Kind::Number(min, max, default, _)
             | Kind::Percent(min, max, default, _)
             | Kind::Integer(min, max, default) => (min, max, default),
-            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset => (0.0, 0.0, 0.0),
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => (0.0, 0.0, 0.0),
         }
     }
 }
@@ -772,6 +781,7 @@ impl Id {
 pub(crate) fn register(
     params: &mut ae::Parameters<Id>,
     input: ae::InData,
+    graph: bool,
 ) -> Result<(), ae::Error> {
     // 日本語を表現できない文字コードでは、項目と選択肢をまとめて英語へ戻す。
     let localized = if locale::japanese(input) {
@@ -809,6 +819,27 @@ pub(crate) fn register(
             Kind::GroupStart { collapsed: true } => ae::ParamFlag::START_COLLAPSED,
             _ => ae::ParamFlag::empty(),
         };
+        if graph
+            && matches!(
+                spec.id,
+                Frequency
+                    | Duration
+                    | Probability
+                    | Attack
+                    | Decay
+                    | Randomness
+                    | Minimum
+                    | Sync
+                    | Octaves
+                    | Seed
+                    | SlideRate
+                    | SlideSeed
+                    | ZoomRate
+                    | ZoomSeed
+            )
+        {
+            flags |= ae::ParamFlag::SUPERVISE;
+        }
         if !matches!(spec.show, Always | Never) {
             flags |= ae::ParamFlag::SKIP_REVEAL_WHEN_UNHIDDEN;
         }
@@ -832,6 +863,16 @@ pub(crate) fn register(
             -1
         };
         match spec.kind {
+            Kind::Graph => {
+                params.add_customized(spec.id, spec.en, ae::NullDef::new(), |param| {
+                    let index = add(param);
+                    param.set_ui_flag(ae::ParamUIFlags::CONTROL, graph);
+                    param.set_ui_flag(ae::ParamUIFlags::INVISIBLE, !graph);
+                    param.set_ui_width(340);
+                    param.set_ui_height(146);
+                    index
+                })?;
+            }
             Kind::GroupStart { .. } | Kind::GroupEnd => {
                 let group_type = if matches!(spec.kind, Kind::GroupStart { .. }) {
                     ae::ParamType::GroupStart
@@ -930,7 +971,7 @@ fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
         Kind::Menu(..) => f64::from(param.as_popup()?.value()),
         Kind::Integer(..) => f64::from(param.as_slider()?.value()),
         Kind::Number(..) | Kind::Percent(..) => param.as_float_slider()?.value(),
-        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset => {
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => {
             return Err(ae::Error::InvalidParms);
         }
     };
@@ -1240,7 +1281,7 @@ fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Resul
     if spec.id == LegacyOctaves
         || matches!(
             spec.kind,
-            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph
         )
     {
         return Ok(());
@@ -1260,9 +1301,27 @@ fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Resul
         Kind::Number(..) | Kind::Percent(..) => {
             param.as_float_slider_mut()?.set_value(value);
         }
-        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset => unreachable!(),
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => unreachable!(),
     }
     Ok(())
+}
+
+pub(crate) fn write_duration(
+    params: &mut ae::Parameters<Id>,
+    percent: f64,
+) -> Result<(), ae::Error> {
+    write_value(params, *Duration.spec(), percent)
+}
+
+pub(crate) fn duration_percent(percent: f64) -> f64 {
+    checked(Duration, percent)
+}
+
+pub(crate) fn may_change_visibility(parameter_index: usize) -> bool {
+    parameter_index
+        .checked_sub(1)
+        .and_then(|index| SPECS.get(index))
+        .is_some_and(|spec| matches!(spec.kind, Kind::Menu(..) | Kind::Reset))
 }
 
 pub(crate) fn parameter_changed(
@@ -1370,6 +1429,7 @@ mod tests {
                     raw[index].u.fs_d.value = default;
                     ae::ParamType::FloatSlider
                 }
+                Kind::Graph => ae::ParamType::NoData,
                 _ => continue,
             };
             raw[index].param_type = type_.into();
@@ -1411,6 +1471,63 @@ mod tests {
 
     fn read_params(params: &ae::Parameters<Id>) -> Settings {
         read(|id| ae_value(params, id)).unwrap()
+    }
+
+    #[test]
+    fn graph_drag_commits_the_duration_once_in_its_own_context() {
+        use ae::sys::*;
+        with_params(|params| {
+            set_menu(params, Mode, 2);
+            let original_speed = ae_value(params, Frequency).unwrap();
+            let original_duration = ae_value(params, Duration).unwrap();
+            let input = unsafe { std::mem::zeroed::<PF_InData>() };
+            let mut context = unsafe { std::mem::zeroed::<PF_Context>() };
+            context.w_type = PF_Window_EFFECT as _;
+            let mut other = context;
+            let fire =
+                |params: &mut ae::Parameters<Id>, context: &mut PF_Context, kind, x, released| {
+                    let mut handle = std::ptr::from_mut(context);
+                    let mut raw = unsafe { std::mem::zeroed::<PF_EventExtra>() };
+                    raw.contextH = &mut handle;
+                    raw.e_type = kind;
+                    raw.effect_win.index = params.index(TimeGraph).unwrap() as _;
+                    raw.effect_win.area = PF_EA_CONTROL as _;
+                    raw.effect_win.current_frame = PF_Rect {
+                        left: 20,
+                        right: 355,
+                        top: 14,
+                        bottom: 160,
+                    };
+                    raw.u.do_click.screen_point = PF_Point { h: x, v: 137 };
+                    raw.u.do_click.last_time = released;
+                    let mut event = ae::EventExtra::from_raw(&mut raw);
+                    crate::time_graph::event(ae::InData::from_raw(&input), params, &mut event)
+                        .unwrap();
+                    ae::EventOutFlags::from_bits_truncate(raw.evt_out_flags)
+                };
+
+            fire(params, &mut context, PF_Event_DO_CLICK, 231, 0);
+            let preview = fire(params, &mut context, PF_Event_DRAG, 275, 0);
+            assert!(preview.contains(ae::EventOutFlags::NEVER_UPDATE));
+            assert_eq!(ae_value(params, Duration).unwrap(), original_duration);
+            assert!(params.get(Duration).unwrap().change_flags().is_empty());
+
+            fire(params, &mut other, PF_Event_DRAG, 203, 1);
+            assert_eq!(ae_value(params, Duration).unwrap(), original_duration);
+            fire(params, &mut context, PF_Event_DRAG, 203, 1);
+            // グラフ左端 62、右端 344 の中点は 203。半周期に一度だけ確定する。
+            assert_eq!(ae_value(params, Duration).unwrap(), 50.0);
+            assert!(
+                params
+                    .get(Duration)
+                    .unwrap()
+                    .change_flags()
+                    .contains(ae::ChangeFlag::CHANGED_VALUE)
+            );
+            assert_eq!(ae_value(params, Frequency).unwrap(), original_speed);
+            fire(params, &mut context, PF_Event_DRAG, 344, 1);
+            assert_eq!(ae_value(params, Duration).unwrap(), 50.0);
+        });
     }
 
     #[test]

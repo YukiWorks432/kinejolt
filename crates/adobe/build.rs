@@ -35,6 +35,7 @@ fn main() {
         Property::AE_Effect_Global_OutFlags(
             OutFlags::DeepColorAware
                 | OutFlags::NonParamVary
+                | OutFlags::CustomUI
                 | OutFlags::SendUpdateParamsUI
                 | OutFlags::WideTimeInput,
         ),
