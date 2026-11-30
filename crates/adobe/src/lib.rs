@@ -9,6 +9,7 @@ mod cuda;
 mod locale;
 #[cfg(all(windows, feature = "cuda"))]
 mod pr_cuda;
+mod time_graph;
 
 use controls::Id;
 
@@ -39,7 +40,12 @@ impl AdobePluginGlobal for Plugin {
         input: ae::InData,
         _: ae::OutData,
     ) -> Result<(), ae::Error> {
-        controls::register(params, input)
+        let graph = unsafe { (*input.as_ptr()).inter.register_ui.is_some() }
+            && input
+                .interact()
+                .register_ui(ae::CustomUIInfo::new().events(ae::CustomEventFlags::EFFECT))
+                .is_ok();
+        controls::register(params, input, graph)
     }
 
     fn handle_command(
@@ -102,9 +108,16 @@ impl AdobePluginGlobal for Plugin {
             ae::Command::SmartRenderGpu { extra } => ae_cuda::render(input, &extra)?,
             ae::Command::UserChangedParam { param_index } => {
                 controls::parameter_changed(params, param_index)?;
-                controls::visibility(params, input, self.id.get().copied())?;
+                if controls::may_change_visibility(param_index) {
+                    controls::visibility(params, input, self.id.get().copied())?;
+                }
+                time_graph::refresh(params, input);
+            }
+            ae::Command::Event { mut extra } => {
+                let _ = time_graph::event(input, params, &mut extra);
             }
             ae::Command::UpdateParamsUi => {
+                time_graph::refresh(params, input);
                 controls::visibility(params, input, self.id.get().copied())?;
             }
             _ => {}

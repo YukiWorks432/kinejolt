@@ -149,7 +149,7 @@ fn sdk_rect(rect: Rect) -> ae::Rect {
     }
 }
 
-fn seconds(input: ae::InData) -> f64 {
+pub(crate) fn seconds(input: ae::InData) -> f64 {
     f64::from(input.current_time()) / f64::from(input.time_scale().max(1))
 }
 

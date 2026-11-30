@@ -1,5 +1,8 @@
 use crate::{Edge, FramePlan, Rect};
 
+const SLIDE_X_LANE: u32 = 0;
+const SCALE_LANE: u32 = 3;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -138,7 +141,7 @@ impl SlideSample {
         } else {
             0.0
         };
-        let x = pixels[0] * level * signal(0);
+        let x = pixels[0] * level * signal(SLIDE_X_LANE);
         let y = pixels[1] * level * signal(1);
         let (sin, cos) = (slide.direction + spread).to_radians().sin_cos();
         [
@@ -238,6 +241,20 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 描画と同じ水平スライド・拡縮の時間変調を、効果の強さを掛ける前の値で返す。
+    pub fn time_signals(&self, seconds: f64) -> [f32; 2] {
+        [
+            self.motion.signal(
+                seconds,
+                self.slide.rate,
+                self.slide.seed_offset,
+                SLIDE_X_LANE,
+            ),
+            self.motion
+                .signal(seconds, self.scale.rate, self.scale.seed_offset, SCALE_LANE),
+        ]
+    }
+
     /// 比例や時間方向の準備を一度だけ行い、画素ごとの描画から分離する。
     pub fn prepare(&self, seconds: f64, bounds: Rect, preview: [f32; 2]) -> FramePlan {
         self.prepare_sampled(
@@ -281,9 +298,9 @@ impl Settings {
         let scale = self.scale.value;
         let grow = neutral(scale.grow);
         let shrink = neutral(scale.shrink);
-        let scale_signal = self
-            .scale
-            .signal(motion, seconds, 3, grow != 0.0 || shrink != 0.0);
+        let scale_signal =
+            self.scale
+                .signal(motion, seconds, SCALE_LANE, grow != 0.0 || shrink != 0.0);
         let scale_range = if motion.mode == Mode::Static {
             grow - shrink
         } else if scale_signal >= 0.0 {
@@ -384,6 +401,29 @@ impl Settings {
 }
 
 impl Motion {
+    /// 1回のイベントの中で、開始を0、終了を1とした包絡線。範囲外は None。
+    pub fn event_envelope(self, position: f32) -> Option<f32> {
+        if !(0.0..1.0).contains(&position) {
+            return None;
+        }
+        let ramp = |position: f32, length: f32| {
+            if length == 0.0 {
+                1.0
+            } else {
+                smooth((position / length).min(1.0))
+            }
+        };
+        Some(match self.mode {
+            Mode::Hold => 1.0,
+            Mode::Burst => ramp(position, self.attack) * ramp(1.0 - position, self.decay),
+            Mode::Spike => {
+                let end = mix(0.15, 1.0, self.decay);
+                ramp(position, self.attack * 0.25) * (1.0 - position / end).max(0.0).powi(2)
+            }
+            Mode::Static | Mode::Wiggle => return None,
+        })
+    }
+
     fn signal(self, seconds: f64, rate: f32, seed_offset: i32, lane: u32) -> f32 {
         if self.mode == Mode::Static {
             return 1.0;
@@ -424,26 +464,8 @@ impl Motion {
                     * self.randomness
                     * random(tick, timing_seed ^ 0x517c_c1b7);
                 let position = ((phase - phase.floor()) as f32 - delay) / self.duration;
-                if !(0.0..1.0).contains(&position) {
-                    return 0.0;
-                }
-                let ramp = |position: f32, length: f32| {
-                    if length == 0.0 {
-                        1.0
-                    } else {
-                        smooth((position / length).min(1.0))
-                    }
-                };
-                let envelope = match self.mode {
-                    Mode::Hold => 1.0,
-                    Mode::Burst => ramp(position, self.attack) * ramp(1.0 - position, self.decay),
-                    Mode::Spike => {
-                        let end = mix(0.15, 1.0, self.decay);
-                        ramp(position, self.attack * 0.25) * (1.0 - position / end).max(0.0).powi(2)
-                    }
-                    _ => unreachable!(),
-                };
-                self.amplitude(tick, lane_seed) * envelope
+                self.event_envelope(position)
+                    .map_or(0.0, |envelope| self.amplitude(tick, lane_seed) * envelope)
             }
         };
         if self.sync == 1.0 {
