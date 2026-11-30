@@ -22,6 +22,13 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn unscaled_size(self, preview: [f32; 2]) -> [f32; 2] {
+        [
+            self.width() as f32 / preview[0],
+            self.height() as f32 / preview[1],
+        ]
+    }
+
     pub fn width(self) -> i32 {
         self.right - self.left
     }

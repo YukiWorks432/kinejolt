@@ -1,8 +1,8 @@
 use crate::{ae, locale};
 use kinejolt_core::{
     Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, FOLLOW_SAMPLE_SECONDS,
-    Mode, Motion, Operator, Rotation, Scale, Settings, Slide as Translation, SlideSample,
-    SpatialRgb,
+    Mode, Motion, Operator, Rotation, Scale, Settings, Slide as Translation, SlideDistance,
+    SlideSample, SpatialRgb,
 };
 
 #[repr(i32)]
@@ -97,6 +97,9 @@ pub(crate) enum Id {
     RgbScaleEnd = 1093,
     RgbShiftEnd = 1094,
     Octaves = 1095,
+    SlideUnit = 1096,
+    SlidePercentX = 1097,
+    SlidePercentY = 1098,
 }
 use Id::*;
 
@@ -119,9 +122,11 @@ enum Show {
     Events,
     Impulses,
     Seam,
+    SlidePixels,
+    SlidePercent,
     Never,
 }
-use Show::{Always, Animated, Events, Impulses, Never, Seam, Wiggle};
+use Show::{Always, Animated, Events, Impulses, Never, Seam, SlidePercent, SlidePixels, Wiggle};
 
 #[derive(Clone, Copy)]
 struct Spec {
@@ -145,6 +150,7 @@ impl Spec {
                 (-16_000_000.0, 16_000_000.0)
             }
             SlideX | SlideY => (-8192.0, 8192.0),
+            SlidePercentX | SlidePercentY => (-100.0, 100.0),
             Degrees => (-2880.0, 2880.0),
             SlideSpread => (0.0, 360.0),
             RotationCenterX | RotationCenterY | ZoomCenterX | ZoomCenterY | RgbCenterX
@@ -367,18 +373,39 @@ const SPECS: &[Spec] = &[
         show: Animated,
     },
     Spec {
+        id: SlideUnit,
+        en: "Slide Unit",
+        ja: "スライドの単位",
+        kind: Kind::Menu(&["px", "%"], &["px", "%"]),
+        show: Always,
+    },
+    Spec {
         id: SlideX,
         en: "Slide X (px)",
         ja: "水平移動 (px)",
         kind: Kind::Number(-2048.0, 2048.0, 0.0, 1),
-        show: Always,
+        show: SlidePixels,
     },
     Spec {
         id: SlideY,
         en: "Slide Y (px)",
         ja: "垂直移動 (px)",
         kind: Kind::Number(-2048.0, 2048.0, 0.0, 1),
-        show: Always,
+        show: SlidePixels,
+    },
+    Spec {
+        id: SlidePercentX,
+        en: "Slide X",
+        ja: "水平移動",
+        kind: Kind::Percent(-25.0, 25.0, 0.0, 2),
+        show: SlidePercent,
+    },
+    Spec {
+        id: SlidePercentY,
+        en: "Slide Y",
+        ja: "垂直移動",
+        kind: Kind::Percent(-25.0, 25.0, 0.0, 2),
+        show: SlidePercent,
     },
     Spec {
         id: SlideDirection,
@@ -1039,12 +1066,21 @@ fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E
     })
 }
 
+const PERCENT_SLIDE_UNIT: f64 = 2.0;
+
 fn slide<E>(v: &impl Fn(Id) -> Result<f64, E>) -> Result<Operator<Translation>, E> {
     operator(
         v,
         [SlideAmount, SlideRate, SlideSeed],
         Translation {
-            pixels: [v(SlideX)? as f32, v(SlideY)? as f32],
+            distance: if v(SlideUnit)? == PERCENT_SLIDE_UNIT {
+                SlideDistance::Fraction([
+                    v(SlidePercentX)? as f32 / 100.0,
+                    v(SlidePercentY)? as f32 / 100.0,
+                ])
+            } else {
+                SlideDistance::Pixels([v(SlideX)? as f32, v(SlideY)? as f32])
+            },
             direction: v(SlideDirection)? as f32,
             spread: v(SlideSpread)? as f32,
         },
@@ -1080,6 +1116,8 @@ fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
         Always => true,
         Never => false,
         Seam => v(Edge)? <= 2.0,
+        SlidePixels => v(SlideUnit)? != PERCENT_SLIDE_UNIT,
+        SlidePercent => v(SlideUnit)? == PERCENT_SLIDE_UNIT,
         Animated => time_mode()? != Mode::Static,
         Wiggle => time_mode()? == Mode::Wiggle,
         Events => matches!(time_mode()?, Mode::Burst | Mode::Hold | Mode::Spike),
@@ -1108,8 +1146,9 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Octaves, 4.0),
             (Randomness, 55.0),
             (Sync, 65.0),
-            (SlideX, 12.0),
-            (SlideY, 8.0),
+            (SlideUnit, PERCENT_SLIDE_UNIT),
+            (SlidePercentX, 1.5),
+            (SlidePercentY, 2.0),
             (Degrees, 1.2),
         ],
         3 => &[
@@ -1121,11 +1160,12 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Randomness, 28.0),
             (Minimum, 65.0),
             (Sync, 100.0),
-            (SlideX, 28.0),
-            (SlideY, 16.0),
+            (SlideUnit, PERCENT_SLIDE_UNIT),
+            (SlidePercentX, 14.0),
+            (SlidePercentY, 9.0),
             (Degrees, 5.0),
-            (ZoomSize, 22.0),
-            (ZoomShrink, 4.0),
+            (ZoomSize, 105.0),
+            (ZoomShrink, 25.0),
             (BlurSize, 7.0),
             (BlurAspect, 65.0),
         ],
@@ -1138,7 +1178,7 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Randomness, 24.0),
             (Minimum, 70.0),
             (Sync, 100.0),
-            (ZoomSize, 42.0),
+            (ZoomSize, 120.0),
             (RedScale, 107.0),
             (BlueScale, 94.0),
         ],
@@ -1149,18 +1189,20 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Probability, 70.0),
             (Minimum, 75.0),
             (Sync, 100.0),
-            (SlideX, 10.0),
-            (SlideY, 4.0),
-            (RedShift, -23.0),
-            (BlueShift, 23.0),
+            (SlideUnit, PERCENT_SLIDE_UNIT),
+            (SlidePercentX, 10.0),
+            (SlidePercentY, 7.0),
+            (RedShift, -72.0),
+            (BlueShift, 72.0),
         ],
         6 => &[
             (Mode, 3.0),
             (Frequency, 12.0),
             (Duration, 100.0),
             (Sync, 100.0),
-            (SlideX, 1.5),
-            (SlideY, 3.5),
+            (SlideUnit, PERCENT_SLIDE_UNIT),
+            (SlidePercentX, 0.45),
+            (SlidePercentY, 1.1),
             (Degrees, 0.4),
         ],
         7 => &[
@@ -1170,11 +1212,12 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Randomness, 50.0),
             (Minimum, 30.0),
             (Sync, 65.0),
-            (SlideX, 65.0),
-            (SlideY, 42.0),
+            (SlideUnit, PERCENT_SLIDE_UNIT),
+            (SlidePercentX, 22.0),
+            (SlidePercentY, 15.0),
             (Degrees, 8.0),
         ],
-        8 => &[(RedScale, 101.2), (BlueScale, 98.8)],
+        8 => &[(RedScale, 104.0), (BlueScale, 96.0)],
         9 => &[
             (Mode, 4.0),
             (Frequency, 6.0),
@@ -1390,8 +1433,8 @@ mod tests {
                     != [0.0; 3]
             }));
 
-            set_float(params, SlideX, 0.0);
-            set_float(params, SlideY, 0.0);
+            set_float(params, SlidePercentX, 0.0);
+            set_float(params, SlidePercentY, 0.0);
             set_float(params, RedShift, 0.0);
             set_float(params, BlueShift, 0.0);
             let edited = read_params(params);
@@ -1406,6 +1449,48 @@ mod tests {
     }
 
     #[test]
+    fn switching_slide_units_preserves_both_values_and_shows_the_active_pair() {
+        with_params(|params| {
+            set_menu(params, Mode, 5);
+            set_float(params, SlideX, 40.0);
+            set_float(params, SlideY, -15.0);
+            set_float(params, SlidePercentX, 12.5);
+            set_float(params, SlidePercentY, -25.0);
+
+            for (unit, pair, expected) in [
+                (1, [SlideX, SlideY], [40.0, -15.0]),
+                (2, [SlidePercentX, SlidePercentY], [240.0, -270.0]),
+                (1, [SlideX, SlideY], [40.0, -15.0]),
+                (2, [SlidePercentX, SlidePercentY], [240.0, -270.0]),
+            ] {
+                set_menu(params, SlideUnit, unit);
+                parameter_changed(params, SlideUnit.parameter_index()).unwrap();
+                let plan = read_params(params).prepare(0.0, BOUNDS, [1.0; 2]);
+                assert_eq!(plan.slide, expected);
+                for id in [SlideX, SlideY, SlidePercentX, SlidePercentY] {
+                    let is_shown = shown(id.spec().show, |id| ae_value(params, id)).unwrap();
+                    assert_eq!(is_shown, pair.contains(&id));
+                    let flags = unsafe { params.get(id).unwrap().as_ref().uu.change_flags };
+                    assert_eq!(flags, 0);
+                }
+            }
+            parameter_changed(params, SlideReset.parameter_index()).unwrap();
+            assert_eq!(ae_value(params, SlideUnit).unwrap(), 1.0);
+            assert!(
+                read_params(params)
+                    .prepare(0.0, BOUNDS, [1.0; 2])
+                    .identity()
+            );
+            set_menu(params, SlideUnit, 2);
+            assert!(
+                read_params(params)
+                    .prepare(0.0, BOUNDS, [1.0; 2])
+                    .identity()
+            );
+        });
+    }
+
+    #[test]
     fn group_reset_stops_time_variation_and_neutralizes_only_the_requested_effect() {
         with_params(|params| {
             set_float(params, SlideX, 20.0);
@@ -1416,13 +1501,16 @@ mod tests {
             parameter_changed(params, TimeReset.parameter_index()).unwrap();
             let still = read_params(params);
             assert_eq!(still.motion.mode, Mode::Static);
-            assert_eq!(still.slide.value.pixels, [20.0, 35.0]);
+            assert_eq!(
+                still.slide.value.distance,
+                SlideDistance::Pixels([20.0, 35.0])
+            );
             assert_eq!(still.rotation.value.degrees, 42.0);
             let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
             assert_eq!(flags, 0);
             parameter_changed(params, SlideReset.parameter_index()).unwrap();
             let after = read_params(params);
-            assert_eq!(after.slide.value.pixels, [0.0; 2]);
+            assert_eq!(after.slide.value.distance, SlideDistance::Pixels([0.0; 2]));
             assert_eq!(after.rotation.value.degrees, 42.0);
             assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
             let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
@@ -1486,7 +1574,13 @@ mod tests {
                     .map(|p| p.slide[0].hypot(p.slide[1]))
                     .fold(0.0, f32::max)
             };
-            assert!(peak_slide(handheld) < peak_slide(quake));
+            assert!((10.0..50.0).contains(&peak_slide(handheld)));
+            assert!(peak_slide(punch) > 180.0);
+            assert!(peak_slide(glitch) > 120.0);
+            assert!(peak_slide(quake) > 250.0);
+            assert!(punch.iter().any(|plan| plan.inverse_rotation[0] < 0.6));
+            assert!(bass.iter().any(|plan| plan.inverse_rotation[0] < 0.55));
+            assert!(glitch.iter().any(|plan| plan.rgb_offset_x[0].abs() > 50.0));
             for bursts in [punch, glitch] {
                 assert!(bursts.iter().filter(|p| p.identity()).count() > bursts.len() / 2);
             }
@@ -1591,7 +1685,8 @@ mod tests {
             let value = match id {
                 Mode => premiere_gpu_value(id, 4.0),
                 Edge => premiere_gpu_value(id, 3.0),
-                SlideY => premiere_gpu_value(id, 2.0),
+                SlideUnit => premiere_gpu_value(id, 1.0),
+                SlidePercentY => premiere_gpu_value(id, 50.0),
                 _ => id.spec().initial_value(),
             };
             Ok::<_, std::convert::Infallible>(value)

@@ -8,10 +8,18 @@ pub(crate) fn classic(
     settings: Settings,
     params: &ae::Parameters<controls::Id>,
 ) -> Result<(), ae::Error> {
+    let bounds = rectangle(source)?;
+    let preview = preview(input);
+    let source_size = if input.is_premiere() || input.width() <= 0 || input.height() <= 0 {
+        bounds.unscaled_size(preview)
+    } else {
+        [input.width() as f32, input.height() as f32]
+    };
     let plan = settings.prepare_sampled(
         seconds(input),
-        rectangle(source)?,
-        preview(input),
+        bounds,
+        source_size,
+        preview,
         follow_samples(input, &settings, params),
     );
     render(input, source, output, plan)
@@ -24,17 +32,18 @@ pub(crate) fn pre_render(
     params: &ae::Parameters<controls::Id>,
 ) -> Result<(), ae::Error> {
     let preview = preview(input);
+    let source_size = [input.width() as f32, input.height() as f32];
     let frame = Rect {
         left: 0,
         top: 0,
-        right: (input.width() as f32 * preview[0]).ceil() as i32,
-        bottom: (input.height() as f32 * preview[1]).ceil() as i32,
+        right: (source_size[0] * preview[0]).ceil() as i32,
+        bottom: (source_size[1] * preview[1]).ceil() as i32,
     };
     let requested = extra.output_request();
     let mut request = requested;
     let time = seconds(input);
     let samples = follow_samples(input, &settings, params);
-    let mut plan = settings.prepare_sampled(time, frame, preview, samples);
+    let mut plan = settings.prepare_sampled(time, frame, source_size, preview, samples);
     let identity = plan.identity();
     if !identity {
         // 反復や逆変換で、出力の部分矩形から離れた入力画素が必要になる。
@@ -63,7 +72,13 @@ pub(crate) fn pre_render(
                 right: sdk_bounds.right,
                 bottom: sdk_bounds.bottom,
             };
-            plan = settings.prepare_sampled(time, bounds, preview, samples);
+            plan = settings.prepare_sampled(
+                time,
+                bounds,
+                bounds.unscaled_size(preview),
+                preview,
+                samples,
+            );
         }
         let bounds = plan.bounds;
         extra.set_max_result_rect(sdk_rect(bounds));

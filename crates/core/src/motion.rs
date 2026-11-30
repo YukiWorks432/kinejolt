@@ -94,9 +94,15 @@ fn neutral(value: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SlideDistance {
+    Pixels([f32; 2]),
+    Fraction([f32; 2]),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Slide {
-    pub pixels: [f32; 2],
+    pub distance: SlideDistance,
     pub direction: f32,
     pub spread: f32,
 }
@@ -111,10 +117,15 @@ pub struct SlideSample {
 }
 
 impl SlideSample {
-    fn offset(self, preview: [f32; 2]) -> [f32; 2] {
+    fn offset(self, reference_size: [f32; 2], preview: [f32; 2]) -> [f32; 2] {
         let slide = self.slide.value;
         let level = self.motion.amount * self.slide.amount;
-        let pixels = slide.pixels.map(neutral);
+        // 角度と分散はプレビュー縮小前のピクセル座標で適用する。
+        let pixels = match slide.distance {
+            SlideDistance::Pixels(pixels) => pixels,
+            SlideDistance::Fraction([x, y]) => [x * reference_size[0], y * reference_size[1]],
+        }
+        .map(neutral);
         if level == 0.0 || pixels == [0.0; 2] {
             return [0.0; 2];
         }
@@ -190,7 +201,7 @@ impl Default for Settings {
         Self {
             motion: Motion::default(),
             slide: Operator::new(Slide {
-                pixels: [0.0; 2],
+                distance: SlideDistance::Pixels([0.0; 2]),
                 direction: 0.0,
                 spread: 0.0,
             }),
@@ -229,7 +240,13 @@ impl Default for Settings {
 impl Settings {
     /// 比例や時間方向の準備を一度だけ行い、画素ごとの描画から分離する。
     pub fn prepare(&self, seconds: f64, bounds: Rect, preview: [f32; 2]) -> FramePlan {
-        self.prepare_sampled(seconds, bounds, preview, None)
+        self.prepare_sampled(
+            seconds,
+            bounds,
+            bounds.unscaled_size(preview),
+            preview,
+            None,
+        )
     }
 
     pub fn follows_slide(&self) -> bool {
@@ -252,6 +269,7 @@ impl Settings {
         &self,
         seconds: f64,
         bounds: Rect,
+        slide_reference_size: [f32; 2],
         preview: [f32; 2],
         follow_samples: Option<[SlideSample; 2]>,
     ) -> FramePlan {
@@ -300,8 +318,8 @@ impl Settings {
             });
             let elapsed = after.seconds - before.seconds;
             let factor = follow_amount * (1.0 / (30.0 * elapsed)) as f32;
-            let a = before.offset(preview);
-            let b = after.offset(preview);
+            let a = before.offset(slide_reference_size, preview);
+            let b = after.offset(slide_reference_size, preview);
             [(b[0] - a[0]) * factor, (b[1] - a[1]) * factor]
         };
         let (rot_sin, rot_cos) = radians.sin_cos();
@@ -334,7 +352,9 @@ impl Settings {
         FramePlan {
             bounds,
             edge: self.edge as u32,
-            slide: self.slide_sample(seconds).offset(preview),
+            slide: self
+                .slide_sample(seconds)
+                .offset(slide_reference_size, preview),
             inverse_rotation: [
                 rot_cos * inverse_zoom,
                 sin_x * inverse_zoom,
