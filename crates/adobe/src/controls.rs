@@ -784,29 +784,27 @@ pub(crate) fn register(
     graph: bool,
 ) -> Result<(), ae::Error> {
     // 日本語を表現できない文字コードでは、項目と選択肢をまとめて英語へ戻す。
-    let localized = if locale::japanese(input) {
+    let localized = locale::japanese_encoder(input).and_then(|encode| {
         SPECS
             .iter()
             .map(|spec| {
                 let name = if spec.ja.is_empty() {
                     std::ffi::CString::default()
                 } else {
-                    locale::encode(input, spec.ja)?
+                    encode(spec.ja)?
                 };
                 if name.to_bytes_with_nul().len() > 32 {
                     return None;
                 }
                 let options = if let Kind::Menu(_, ja) = spec.kind {
-                    Some(locale::encode(input, &ja.join("|"))?)
+                    Some(encode(&ja.join("|"))?)
                 } else {
                     None
                 };
                 Some((name, options))
             })
             .collect::<Option<Vec<_>>>()
-    } else {
-        None
-    };
+    });
     for (index, spec) in SPECS.iter().enumerate() {
         let localized = localized.as_ref().map(|strings| &strings[index]);
         let (slider_min, slider_max, _) = spec.kind.limits();
