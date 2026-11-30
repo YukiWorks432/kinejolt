@@ -163,7 +163,14 @@ unsafe extern "C" fn render(
         };
         let (x, y) = render.downsample_factor();
         let scale = [x, y].map(preview_multiplier);
-        let plan = settings.prepare_sampled(time as f64 / tick_rate as f64, rect, scale, follow);
+        // 入力 PPix の全寸法をプレビュー倍率で戻し、px と同じ座標系に揃える。
+        let plan = settings.prepare_sampled(
+            time as f64 / tick_rate as f64,
+            rect,
+            rect.unscaled_size(scale),
+            scale,
+            follow,
+        );
         let make_image = |frame| {
             cuda::Image::new(
                 gpu.gpu_ppix_data(frame)?,
@@ -212,14 +219,14 @@ fn preview_multiplier(factor: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kinejolt_core::{Edge, Mode, Settings};
+    use kinejolt_core::{Edge, Mode, Settings, SlideDistance};
 
     #[test]
     fn preview_uses_the_ratio_of_rendered_pixels_to_source_pixels() {
         let mut settings = Settings::default();
         settings.motion.mode = Mode::Static;
         settings.edge = Edge::Transparent;
-        settings.slide.value.pixels = [0.0, 22.0];
+        settings.slide.value.distance = SlideDistance::Pixels([0.0, 22.0]);
         let read = |_, y| [y as f32, 0.0, 0.0, 1.0];
         for (factor, height, y) in [(2.0, 48, 11), (1.0, 96, 22), (0.5, 192, 44)] {
             let bounds = Rect {

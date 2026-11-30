@@ -1,6 +1,6 @@
 use kinejolt_core::{
     Edge, ExposureDirection, FOLLOW_SAMPLE_SECONDS, FramePlan, Mode, Pixel, Rect, Settings,
-    SpatialRgb,
+    SlideDistance, SpatialRgb,
 };
 
 const BOUNDS: Rect = Rect {
@@ -26,7 +26,7 @@ fn close(actual: Pixel, expected: Pixel) {
 #[test]
 fn zero_amount_preserves_hdr_and_transparency() {
     let mut settings = still();
-    settings.slide.value.pixels = [36.0, 22.0];
+    settings.slide.value.distance = SlideDistance::Pixels([36.0, 22.0]);
     settings.rgb.value.shift = [-8.0, 0.0, 8.0];
     settings.exposure.value.ev = 0.5;
     settings.seam_blur = 3.0;
@@ -42,7 +42,7 @@ fn zero_amount_preserves_hdr_and_transparency() {
 #[test]
 fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
     let mut settings = still();
-    settings.slide.value.pixels = [4.0, 2.0];
+    settings.slide.value.distance = SlideDistance::Pixels([4.0, 2.0]);
     settings.motion.amount = 0.5;
     let scaled = Rect {
         right: 4,
@@ -58,9 +58,30 @@ fn amount_and_preview_scale_shift_the_actual_source_coordinate() {
 }
 
 #[test]
+fn relative_slide_uses_full_image_before_direction_and_preview_scaling() {
+    let mut settings = still();
+    settings.slide.value.distance = SlideDistance::Fraction([0.25, -0.125]);
+    settings.slide.value.direction = 90.0;
+    let tile = Rect {
+        left: 3,
+        top: 2,
+        right: 15,
+        bottom: 10,
+    };
+    for (image_size, preview, expected) in [
+        ([32.0, 16.0], FULL, [2.0, 8.0, 0.0, 0.0]),
+        ([64.0, 48.0], FULL, [6.0, 16.0, 0.0, 0.0]),
+        ([64.0, 48.0], [0.25, 0.5], [1.5, 8.0, 0.0, 0.0]),
+    ] {
+        let plan = settings.prepare_sampled(0.0, tile, image_size, preview, None);
+        close([plan.slide[0], plan.slide[1], 0.0, 0.0], expected);
+    }
+}
+
+#[test]
 fn edges_fold_repeat_extend_or_discard_at_both_sides() {
     let mut settings = still();
-    settings.slide.value.pixels = [2.0, 0.0];
+    settings.slide.value.distance = SlideDistance::Pixels([2.0, 0.0]);
     let read = |x, _| [x as f32, 1.0, 0.0, 1.0];
     for (edge, left, right) in [
         (Edge::Unfold, [1.0, 1.0, 0.0, 1.0], [6.0, 1.0, 0.0, 1.0]),
@@ -69,9 +90,9 @@ fn edges_fold_repeat_extend_or_discard_at_both_sides() {
         (Edge::Transparent, [0.0; 4], [0.0; 4]),
     ] {
         settings.edge = edge;
-        settings.slide.value.pixels[0] = 2.0;
+        settings.slide.value.distance = SlideDistance::Pixels([2.0, 0.0]);
         close(settings.prepare(0.0, BOUNDS, FULL).pixel(0, 2, read), left);
-        settings.slide.value.pixels[0] = -2.0;
+        settings.slide.value.distance = SlideDistance::Pixels([-2.0, 0.0]);
         close(settings.prepare(0.0, BOUNDS, FULL).pixel(7, 2, read), right);
     }
 }
@@ -104,7 +125,7 @@ fn exposure_preserves_negative_hdr_and_alpha() {
 #[test]
 fn slide_direction_turns_the_axes_before_preview_scaling() {
     let mut settings = still();
-    settings.slide.value.pixels = [2.0, 0.0];
+    settings.slide.value.distance = SlideDistance::Pixels([2.0, 0.0]);
     settings.slide.value.direction = 90.0;
     let read = |x, y| [x as f32, y as f32, 0.0, 1.0];
     close(
@@ -259,7 +280,7 @@ fn blur_varies_continuously_at_wide_sampling_boundaries() {
 fn oblique_one_axis_blur_stays_on_axis_after_a_subpixel_slide() {
     let mut settings = still();
     settings.edge = Edge::Transparent;
-    settings.slide.value.pixels = [0.5, 0.5];
+    settings.slide.value.distance = SlideDistance::Pixels([0.5, 0.5]);
     settings.blur.value.radius = 128.0;
     settings.blur.value.direction = 45.0;
     settings.blur.value.aspect = 0.0;
@@ -448,7 +469,7 @@ fn rgb_scaling_and_shift_compose_with_an_independent_center() {
 #[test]
 fn follow_slide_contributes_only_when_slide_moves() {
     let mut settings = still();
-    settings.slide.value.pixels = [36.0, 22.0];
+    settings.slide.value.distance = SlideDistance::Pixels([36.0, 22.0]);
     settings.rgb.value.follow = 1.0;
     assert_eq!(settings.prepare(0.0, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
     settings.motion.mode = Mode::Wiggle;
@@ -458,7 +479,7 @@ fn follow_slide_contributes_only_when_slide_moves() {
             && plan.rgb_offset_x[1] == 0.0
             && plan.rgb_offset_x[0] == -plan.rgb_offset_x[2]
     }));
-    settings.slide.value.pixels = [0.0; 2];
+    settings.slide.value.distance = SlideDistance::Pixels([0.0; 2]);
     assert_eq!(settings.prepare(0.1, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
 }
 
@@ -466,7 +487,7 @@ fn follow_slide_contributes_only_when_slide_moves() {
 fn follow_slide_sees_keyframes_in_static_mode() {
     let mut settings = still();
     settings.motion.amount = 0.5;
-    settings.slide.value.pixels = [60.0, 0.0];
+    settings.slide.value.distance = SlideDistance::Pixels([60.0, 0.0]);
     settings.rgb.value.follow = 1.0;
     let times = [0.5 - FOLLOW_SAMPLE_SECONDS, 0.5 + FOLLOW_SAMPLE_SECONDS];
     // 1 秒に 60 px 移動すると、30 fps 相当で 2 px。共通の強さ 50% で色は 1 px ずれる。
@@ -475,29 +496,33 @@ fn follow_slide_sees_keyframes_in_static_mode() {
         sample.motion.amount = time as f32;
         sample
     });
-    let plan = settings.prepare_sampled(0.5, BOUNDS, FULL, Some(moving));
+    let plan =
+        settings.prepare_sampled(0.5, BOUNDS, BOUNDS.unscaled_size(FULL), FULL, Some(moving));
     assert!((plan.rgb_offset_x[0] + 1.0).abs() < 1.0e-5);
     assert_eq!(plan.rgb_offset_x[1], 0.0);
     assert!((plan.rgb_offset_x[2] - 1.0).abs() < 1.0e-5);
     let stopped = times.map(|time| settings.slide_sample(time));
     assert_eq!(
         settings
-            .prepare_sampled(0.5, BOUNDS, FULL, Some(stopped))
+            .prepare_sampled(0.5, BOUNDS, BOUNDS.unscaled_size(FULL), FULL, Some(stopped))
             .rgb_offset_x,
         [0.0; 3],
     );
 
     settings.motion.amount = 1.0;
-    settings.slide.value.pixels = [0.0; 2];
+    settings.slide.value.distance = SlideDistance::Fraction([0.0; 2]);
     assert!(settings.follows_slide());
     let crossing = times.map(|time| {
         let mut sample = settings.slide_sample(time);
-        sample.slide.value.pixels[0] = ((time - 0.5) * 60.0) as f32;
+        sample.slide.value.distance = SlideDistance::Fraction([(time - 0.5) as f32, 0.0]);
+        sample.slide.value.direction = 90.0;
         sample
     });
-    let plan = settings.prepare_sampled(0.5, BOUNDS, FULL, Some(crossing));
+    // 毎秒 100% の水平移動。120 px 幅で 90 度回し、垂直 1/2 プレビューでは 30 fps 換算で 2 px。
+    let plan = settings.prepare_sampled(0.5, BOUNDS, [120.0, 60.0], [0.25, 0.5], Some(crossing));
     assert_eq!(plan.slide, [0.0; 2]);
-    assert_eq!(plan.rgb_offset_x, [-2.0, 0.0, 2.0]);
+    assert!(plan.rgb_offset_x.iter().all(|value| value.abs() < 1.0e-5));
+    assert_eq!(plan.rgb_offset_y, [-2.0, 0.0, 2.0]);
 }
 
 #[test]
@@ -506,7 +531,7 @@ fn follow_slide_moves_rgb_even_when_the_rgb_event_is_idle() {
     settings.motion.mode = Mode::Burst;
     settings.motion.duration = 0.2;
     settings.motion.sync = 0.0;
-    settings.slide.value.pixels = [36.0, 22.0];
+    settings.slide.value.distance = SlideDistance::Pixels([36.0, 22.0]);
     settings.rgb.value.shift = [4.0, 0.0, -4.0];
     let time = (0..1200)
         .map(|frame| f64::from(frame) / 120.0)
@@ -522,7 +547,7 @@ fn follow_slide_moves_rgb_even_when_the_rgb_event_is_idle() {
     assert!(offset[0].abs() > 0.1);
     assert_eq!(offset[1], 0.0);
     assert_eq!(offset[0], -offset[2]);
-    settings.slide.value.pixels = [0.0; 2];
+    settings.slide.value.distance = SlideDistance::Pixels([0.0; 2]);
     assert_eq!(settings.prepare(time, BOUNDS, FULL).rgb_offset_x, [0.0; 3]);
 }
 
@@ -533,7 +558,7 @@ fn event_sync_controls_timing_without_sharing_operator_amplitudes() {
     settings.motion.duration = 0.3;
     settings.motion.probability = 0.6;
     settings.motion.sync = 1.0;
-    settings.slide.value.pixels = [36.0, 22.0];
+    settings.slide.value.distance = SlideDistance::Pixels([36.0, 22.0]);
     settings.exposure.value.ev = 0.5;
     settings.exposure.rate = 1.7;
     settings.exposure.seed_offset = 7;
@@ -557,7 +582,7 @@ fn event_sync_controls_timing_without_sharing_operator_amplitudes() {
 #[test]
 fn same_time_and_seed_are_independent_of_evaluation_order() {
     let mut settings = Settings::default();
-    settings.slide.value.pixels = [36.0, 22.0];
+    settings.slide.value.distance = SlideDistance::Pixels([36.0, 22.0]);
     let time = 0.375;
     for mode in [
         Mode::Wiggle,
@@ -578,7 +603,7 @@ fn same_time_and_seed_are_independent_of_evaluation_order() {
 #[test]
 fn rounding_at_neutral_values_preserves_the_pixel_and_skips_the_blur_pass() {
     let mut settings = still();
-    settings.slide.value.pixels = [f32::EPSILON; 2];
+    settings.slide.value.distance = SlideDistance::Pixels([f32::EPSILON; 2]);
     settings.rotation.value.degrees = -f32::EPSILON;
     settings.scale.value.grow = f32::EPSILON;
     settings.rgb.value.scale = [1.0 + f32::EPSILON, 1.0, 1.0 - f32::EPSILON];
@@ -599,7 +624,7 @@ fn rounding_at_neutral_values_preserves_the_pixel_and_skips_the_blur_pass() {
         original
     );
 
-    settings.slide.value.pixels[0] = 0.01;
+    settings.slide.value.distance = SlideDistance::Pixels([0.01, 0.0]);
     let plan = settings.prepare(0.0, BOUNDS, FULL);
     let sample = plan.pixel(3, 2, |x, _| [x as f32, 0.0, 0.0, 1.0]);
     assert!((sample[0] - 2.99).abs() < 1.0e-5);
