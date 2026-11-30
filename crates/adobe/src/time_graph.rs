@@ -1,7 +1,7 @@
 use crate::{ae, controls, cpu, locale};
 use ae::drawbot::{ColorRgba, PointF32, RectF32, TextAlignment, TextTruncation};
 use controls::Id;
-use kinejolt_core::Settings;
+use kinejolt_core::{Mode, Motion, Settings};
 struct Plot {
     left: f32,
     top: f32,
@@ -60,7 +60,6 @@ pub(crate) fn event(
     // ホストが各エフェクトの UI コンテキスト専用に確保する領域。
     // モードとドラッグ中の整数パーセントを保持する。0 はドラッグなし。
     let state = unsafe { std::ptr::addr_of_mut!((*context).plugin_state) };
-    let [timing, pending, ..] = unsafe { *state };
     let kind = event.as_ref().e_type;
     match kind {
         ae::sys::PF_Event_NEW_CONTEXT => {
@@ -77,6 +76,7 @@ pub(crate) fn event(
         _ => return Ok(()),
     }
 
+    let [timing, pending, ..] = unsafe { *state };
     let frame = event.current_frame();
     let Some(plot) = Plot::new(frame) else {
         return Ok(());
@@ -84,7 +84,7 @@ pub(crate) fn event(
     let settings = controls::read(|id| controls::ae_value(params, id))?;
     let has_shape = settings.motion.event_envelope(0.0).is_some();
     let shape = has_shape && timing == 0;
-    let duration = if pending == 0 {
+    let duration = if !shape || pending == 0 {
         controls::ae_value(params, Id::Duration)?
     } else {
         pending as f64
@@ -139,6 +139,59 @@ pub(crate) fn event(
     }
     event.set_event_out_flags(flags);
     Ok(())
+}
+
+const TRACE_STEPS: u32 = 512;
+
+fn shape_points(motion: Motion) -> impl Iterator<Item = (f32, f32)> {
+    std::iter::once((0.0, 0.0))
+        .chain((0..=TRACE_STEPS).map(move |step| {
+            let fraction = step as f32 / TRACE_STEPS as f32;
+            let amplitude = motion
+                .event_envelope(fraction.min(1.0_f32.next_down()))
+                .unwrap_or(0.0);
+            (fraction * motion.duration, amplitude)
+        }))
+        .chain([(motion.duration, 0.0), (1.0, 0.0)])
+}
+
+fn timing_samples(settings: Settings, start: f64) -> (f64, impl Iterator<Item = [f32; 2]>) {
+    let motion = settings.motion;
+    let rate = if motion.sync == 1.0 {
+        1.0
+    } else {
+        settings.slide.rate.max(settings.scale.rate).max(1.0)
+    };
+    let frequency = f64::from(motion.frequency) * f64::from(rate);
+    let span = if motion.mode == Mode::Static {
+        2.0
+    } else {
+        (6.0 / frequency).min(2.0)
+    };
+    let step_seconds = span / f64::from(TRACE_STEPS);
+    // 最短のスパイクは周期の0.15%。表示の1区間に収まる短い動きも、ピークを残す。
+    let inner_steps = if motion.event_envelope(0.0).is_some() {
+        (step_seconds * frequency * 2048.0).ceil() as u32
+    } else {
+        1
+    };
+    let samples = (0..=TRACE_STEPS).map(move |step| {
+        let origin = start + f64::from(step) * step_seconds;
+        let mut peak = settings.time_signals(origin);
+        if step != TRACE_STEPS {
+            for index in 1..inner_steps {
+                let offset = step_seconds * f64::from(index) / f64::from(inner_steps);
+                for (value, sampled) in peak.iter_mut().zip(settings.time_signals(origin + offset))
+                {
+                    if sampled.abs() > value.abs() {
+                        *value = sampled;
+                    }
+                }
+            }
+        }
+        peak
+    });
+    (span, samples)
 }
 
 fn draw(
@@ -211,40 +264,30 @@ fn draw(
 
     settings.motion.duration = duration as f32 / 100.0;
     let now = cpu::seconds(input);
-    let time = if shape {
-        1.0 / f64::from(settings.motion.frequency)
-    } else {
-        2.0
-    };
-    let samples = 512;
     let mut slide = supplier.new_path()?;
     let mut scale = supplier.new_path()?;
-    for step in 0..=samples {
-        let fraction = step as f32 / samples as f32;
-        let [a, b] = if shape {
-            [
-                settings
-                    .motion
-                    .event_envelope(fraction / settings.motion.duration)
-                    .unwrap_or(0.0),
-                0.0,
-            ]
-        } else {
-            settings.time_signals(now + f64::from(fraction) * time)
-        };
-        let x = plot.x(fraction);
-        if step == 0 {
-            slide.move_to(x, plot.y(a, shape))?;
-        } else {
-            slide.line_to(x, plot.y(a, shape))?;
+    let time = if shape {
+        slide.move_to(plot.left, plot.bottom)?;
+        for (x, y) in shape_points(settings.motion) {
+            slide.line_to(plot.x(x), plot.y(y, true))?;
         }
-        if !shape {
-            if step % 8 == 0 {
-                scale.move_to(x, plot.y(b, shape))?;
-            } else if step % 8 < 6 {
-                scale.line_to(x, plot.y(b, shape))?;
+        1.0 / f64::from(settings.motion.frequency)
+    } else {
+        let (span, trace) = timing_samples(settings, now);
+        for (step, [a, b]) in trace.enumerate() {
+            let x = plot.x(step as f32 / TRACE_STEPS as f32);
+            if step == 0 {
+                slide.move_to(x, plot.y(a, false))?;
+                scale.move_to(x, plot.y(b, false))?;
+            } else {
+                slide.line_to(x, plot.y(a, false))?;
+                scale.line_to(x, plot.y(b, false))?;
             }
         }
+        span
+    };
+    if !shape {
+        surface.stroke_path(&supplier.new_pen(&SCALE, 3.5)?, &scale)?;
     }
     surface.stroke_path(&supplier.new_pen(&SLIDE, 1.75)?, &slide)?;
     if shape {
@@ -262,8 +305,6 @@ fn draw(
                 height: 6.0,
             },
         )?;
-    } else {
-        surface.stroke_path(&supplier.new_pen(&SCALE, 1.5)?, &scale)?;
     }
 
     if !supplier.supports_text()? {
@@ -323,10 +364,10 @@ fn draw(
         )?;
     }
     label("0", plot.left, plot.bottom + 17.0, &text)?;
-    let end = if shape {
+    let end = if shape || time < 1.0 {
         format!("{:.0} ms", time * 1000.0)
     } else {
-        "+2 s".into()
+        format!("{time:.1} s")
     };
     label(
         &end,
@@ -335,4 +376,37 @@ fn draw(
         &text,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_pulses_still_appear_in_the_graph() {
+        let mut settings = Settings::default();
+        settings.motion.mode = Mode::Spike;
+        settings.motion.duration = 0.01;
+        settings.motion.attack = 1.0;
+        settings.motion.decay = 0.0;
+        // スパイクが正となるのは、周期の最初の0.15%の内部だけ。
+        let points = shape_points(settings.motion);
+        let active: Vec<_> = points.filter(|(_, value)| *value > 0.0).collect();
+        assert!(!active.is_empty());
+        assert!(active.iter().all(|(x, _)| *x < 0.0015));
+
+        settings.motion.mode = Mode::Hold;
+        settings.motion.frequency = 16.0;
+        settings.motion.randomness = 0.0;
+        settings.motion.sync = 0.0;
+        settings.motion.seed = 7;
+        settings.slide.rate = 16.0;
+        settings.scale.rate = 16.0;
+        // 2秒を512等分する方法では、256 Hzの1周期につき常に同じ位相を外す。
+        let (_, points) = timing_samples(settings, 0.0);
+        let present = points.fold([false; 2], |[slide, scale], values| {
+            [slide || values[0] != 0.0, scale || values[1] != 0.0]
+        });
+        assert_eq!(present, [true; 2]);
+    }
 }

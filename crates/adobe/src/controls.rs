@@ -1310,7 +1310,7 @@ pub(crate) fn write_duration(
     params: &mut ae::Parameters<Id>,
     percent: f64,
 ) -> Result<(), ae::Error> {
-    write_value(params, *Duration.spec(), duration_percent(percent))
+    write_value(params, *Duration.spec(), percent)
 }
 
 pub(crate) fn duration_percent(percent: f64) -> f64 {
