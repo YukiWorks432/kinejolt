@@ -1161,8 +1161,8 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Minimum, 65.0),
             (Sync, 100.0),
             (SlideUnit, PERCENT_SLIDE_UNIT),
-            (SlidePercentX, 14.0),
-            (SlidePercentY, 9.0),
+            (SlidePercentX, 50.0),
+            (SlidePercentY, 50.0),
             (Degrees, 5.0),
             (ZoomSize, 105.0),
             (ZoomShrink, 25.0),
@@ -1190,10 +1190,13 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (Minimum, 75.0),
             (Sync, 100.0),
             (SlideUnit, PERCENT_SLIDE_UNIT),
-            (SlidePercentX, 10.0),
-            (SlidePercentY, 7.0),
+            (SlidePercentX, 50.0),
+            (SlidePercentY, 50.0),
+            (ZoomSize, 100.0),
             (RedShift, -72.0),
             (BlueShift, 72.0),
+            (BlurSize, 100.0),
+            (BlurAspect, 0.0),
         ],
         6 => &[
             (Mode, 3.0),
@@ -1415,6 +1418,7 @@ mod tests {
         with_params(|params| {
             set_float(params, Amount, 42.0);
             set_float(params, Ev, 3.0);
+            set_float(params, BlurDirection, 45.0);
             select_preset(params, 5);
             assert_eq!(ae_value(params, Preset).unwrap(), 1.0);
             assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
@@ -1427,6 +1431,12 @@ mod tests {
             assert_eq!(flags, 0);
             let settings = read_params(params);
             assert!((0..120).any(|frame| {
+                let [x, y, cross_x, cross_y] = settings
+                    .prepare(f64::from(frame) / 60.0, BOUNDS, [1.0; 2])
+                    .blur;
+                x > 0.0 && [y, cross_x, cross_y] == [0.0; 3]
+            }));
+            assert!((0..120).any(|frame| {
                 settings
                     .prepare(f64::from(frame) / 60.0, BOUNDS, [1.0; 2])
                     .rgb_offset_x
@@ -1437,6 +1447,8 @@ mod tests {
             set_float(params, SlidePercentY, 0.0);
             set_float(params, RedShift, 0.0);
             set_float(params, BlueShift, 0.0);
+            set_float(params, ZoomSize, 0.0);
+            set_float(params, BlurSize, 0.0);
             let edited = read_params(params);
             assert!((0..120).all(|frame| {
                 edited
@@ -1575,13 +1587,15 @@ mod tests {
                     .fold(0.0, f32::max)
             };
             assert!((10.0..50.0).contains(&peak_slide(handheld)));
-            assert!(peak_slide(punch) > 180.0);
-            assert!(peak_slide(glitch) > 120.0);
             assert!(peak_slide(quake) > 250.0);
             assert!(punch.iter().any(|plan| plan.inverse_rotation[0] < 0.6));
             assert!(bass.iter().any(|plan| plan.inverse_rotation[0] < 0.55));
             assert!(glitch.iter().any(|plan| plan.rgb_offset_x[0].abs() > 50.0));
+            assert!(glitch.iter().any(|plan| plan.inverse_rotation[0] < 0.58));
+            assert!(glitch.iter().any(|plan| plan.blur[0] > 75.0));
             for bursts in [punch, glitch] {
+                assert!(bursts.iter().any(|plan| plan.slide[0].abs() > 670.0));
+                assert!(bursts.iter().any(|plan| plan.slide[1].abs() > 375.0));
                 assert!(bursts.iter().filter(|p| p.identity()).count() > bursts.len() / 2);
             }
             assert!(film.windows(2).any(|pair| pair[0].slide != pair[1].slide));
