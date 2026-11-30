@@ -17,30 +17,42 @@ pub(crate) fn japanese(input: ae::InData) -> bool {
     }
 }
 
-pub(crate) fn encode(input: ae::InData, text: &str) -> Option<CString> {
+pub(crate) fn japanese_encoder(input: ae::InData) -> Option<impl Fn(&str) -> Option<CString>> {
+    if !japanese(input) {
+        return None;
+    }
+    let is_premiere = input.is_premiere();
+
     #[cfg(windows)]
-    let bytes = {
-        use windows_sys::Win32::Globalization::{GetACP, GetOEMCP};
-        // Premiere Pro は ANSI、After Effects の従来モードは OEM を参照する。
-        let code_page = unsafe {
-            if input.is_premiere() {
-                GetACP()
-            } else {
-                GetOEMCP()
-            }
-        };
-        encode_windows(text, code_page)?
+    let encoding = {
+        use windows_sys::Win32::Globalization::{CP_UTF8, GetACP, GetOEMCP};
+
+        if is_premiere {
+            unsafe { GetACP() }
+        } else if input.is_after_effects() && windows_product_version() == Some([26, 5, 3]) {
+            // AE 26.5.3 は一部の従来文字列を UTF-8 と解釈する。
+            CP_UTF8
+        } else {
+            unsafe { GetOEMCP() }
+        }
     };
+    #[cfg(target_os = "macos")]
+    let encoding = if is_premiere {
+        objc2_core_foundation::CFString::system_encoding()
+    } else {
+        unsafe { GetApplicationTextEncoding() }
+    };
+
+    Some(move |text: &str| encode(text, encoding))
+}
+
+fn encode(text: &str, encoding: u32) -> Option<CString> {
+    #[cfg(windows)]
+    let bytes = encode_windows(text, encoding)?;
     #[cfg(target_os = "macos")]
     let bytes = {
         use objc2_core_foundation::{CFRange, CFString};
         let source = CFString::from_str(text);
-        // After Effects の従来 API は、アプリ固有の文字コードを参照する。
-        let encoding = if input.is_premiere() {
-            CFString::system_encoding()
-        } else {
-            unsafe { GetApplicationTextEncoding() }
-        };
         let length = source.length();
         let size = CFString::maximum_size_for_encoding(length, encoding);
         let mut bytes = vec![0_u8; usize::try_from(size).ok()?];
@@ -117,13 +129,12 @@ mod tests {
 }
 
 #[cfg(windows)]
-fn premiere_language() -> Option<String> {
+fn windows_product_version() -> Option<[u32; 3]> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null_mut, read_unaligned};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
     };
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     use windows_sys::core::w;
 
     // PF_InData.version は効果 API の版。設定を保存するキーには実行中の製品の版を使う。
@@ -144,7 +155,20 @@ fn premiere_language() -> Option<String> {
         return None;
     }
     let version = unsafe { read_unaligned(data.cast::<VS_FIXEDFILEINFO>()) };
-    let major = version.dwProductVersionMS >> 16;
+    Some([
+        version.dwProductVersionMS >> 16,
+        version.dwProductVersionMS & 0xffff,
+        version.dwProductVersionLS >> 16,
+    ])
+}
+
+#[cfg(windows)]
+fn premiere_language() -> Option<String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows_sys::core::w;
+
+    let [major, ..] = windows_product_version()?;
     let key: Vec<u16> = format!("Software\\Adobe\\Premiere Pro\\{major}.0")
         .encode_utf16()
         .chain([0])
