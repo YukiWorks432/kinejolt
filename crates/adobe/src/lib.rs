@@ -78,7 +78,9 @@ impl AdobePluginGlobal for Plugin {
                     let _ = self.id.set(id);
                 }
             }
-            ae::Command::About => output.set_return_msg("Kinejolt 0.1.0"),
+            ae::Command::About => {
+                output.set_return_msg(concat!("Kinejolt ", env!("CARGO_PKG_VERSION")))
+            }
             ae::Command::Render {
                 in_layer,
                 mut out_layer,
