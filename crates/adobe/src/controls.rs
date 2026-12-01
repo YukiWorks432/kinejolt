@@ -1,8 +1,8 @@
 use crate::{ae, locale};
 use kinejolt_core::{
-    Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, FOLLOW_SAMPLE_SECONDS,
-    Mode, Motion, Operator, Rect, RenderPlan, Rotation, Scale, Settings, Shutter,
-    Slide as Translation, SlideDistance, SlideSample, SpatialRgb, TransformSample,
+    BeatTiming, Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection,
+    FOLLOW_SAMPLE_SECONDS, Mode, Motion, Operator, Rect, RenderPlan, Rotation, Scale, Settings,
+    Shutter, Slide as Translation, SlideDistance, SlideSample, SpatialRgb, TransformSample,
 };
 
 #[repr(i32)]
@@ -107,6 +107,12 @@ pub(crate) enum Id {
     ShutterSamples = 1103,
     MotionBlurReset = 1104,
     MotionBlurEnd = 1105,
+    SpeedUnit = 1106,
+    Tempo = 1107,
+    BeatInterval = 1108,
+    BeatOrigin = 1109,
+    SetBeatOrigin = 1110,
+    SharedEventStart = 1111,
 }
 use Id::*;
 
@@ -118,7 +124,7 @@ enum Kind {
     Integer(f64, f64, f64),
     GroupStart { collapsed: bool },
     GroupEnd,
-    Reset,
+    Button,
     Graph,
 }
 
@@ -126,6 +132,9 @@ enum Kind {
 enum Show {
     Always,
     Animated,
+    Hertz,
+    Beats,
+    BeatEvents,
     Wiggle,
     Events,
     Impulses,
@@ -151,6 +160,8 @@ impl Spec {
             Amount | SlideAmount | RotateAmount | ZoomAmount | RgbAmount | BlurAmount
             | EvAmount => (0.0, 200.0),
             Frequency => (0.05, 60.0),
+            Tempo => (20.0, 400.0),
+            BeatOrigin => (-86_400.0, 86_400.0),
             Octaves => (0.0, 4.0),
             Duration => (1.0, 100.0),
             SlideRate | RotateRate | ZoomRate | RgbRate | BlurRate | EvRate => (0.01, 32.0),
@@ -179,10 +190,10 @@ impl Spec {
 
     // グループをリセットしたときは時間変調を止め、効果ごとの値は維持する。
     fn reset_value(self) -> f64 {
-        if self.id == Mode {
-            5.0
-        } else {
-            self.kind.limits().2
+        match self.id {
+            Mode => 5.0,
+            BeatInterval => 6.0,
+            _ => self.kind.limits().2,
         }
     }
 
@@ -220,12 +231,40 @@ impl Spec {
             id,
             en: "Reset",
             ja: "リセット",
-            kind: Kind::Reset,
+            kind: Kind::Button,
             show: Always,
         }
     }
 }
 
+const BPM_UNIT: f64 = 2.0;
+const BEAT_INTERVALS: [(u8, u8); 10] = [
+    (1, 8),
+    (1, 4),
+    (1, 3),
+    (1, 2),
+    (2, 3),
+    (1, 1),
+    (3, 2),
+    (2, 1),
+    (3, 1),
+    (4, 1),
+];
+const BEAT_INTERVAL_EN: [&str; 10] = [
+    "1/8 beat",
+    "1/4 beat",
+    "1/3 beat",
+    "1/2 beat",
+    "2/3 beat",
+    "1 beat",
+    "1.5 beats",
+    "2 beats",
+    "3 beats",
+    "4 beats",
+];
+const BEAT_INTERVAL_JA: [&str; 10] = [
+    "1/8 拍", "1/4 拍", "1/3 拍", "1/2 拍", "2/3 拍", "1 拍", "1.5 拍", "2 拍", "3 拍", "4 拍",
+];
 const MODE_EN: [&str; 5] = ["Wiggle", "Burst", "Hold", "Spike", "Static"];
 const MODE_JA: [&str; 5] = ["ウィグル", "バースト", "保持", "スパイク", "静止"];
 const EDGE_EN: [&str; 4] = ["Unfold", "Repeat", "Clamp", "Transparent"];
@@ -280,11 +319,56 @@ const SPECS: &[Spec] = &[
         show: Always,
     },
     Spec {
+        id: SpeedUnit,
+        en: "Speed Unit",
+        ja: "速度指定",
+        kind: Kind::Menu(&["Hz", "BPM / Beats"], &["Hz", "BPM・拍"]),
+        show: Animated,
+    },
+    Spec {
         id: Frequency,
         en: "Speed (Hz)",
         ja: "速度 (Hz)",
         kind: Kind::Number(0.5, 8.0, 3.0, 2),
-        show: Animated,
+        show: Show::Hertz,
+    },
+    Spec {
+        id: Tempo,
+        en: "BPM",
+        ja: "BPM",
+        kind: Kind::Number(40.0, 240.0, 120.0, 2),
+        show: Show::Beats,
+    },
+    Spec {
+        id: BeatInterval,
+        en: "Beat Interval",
+        ja: "拍間隔",
+        kind: Kind::Menu(&BEAT_INTERVAL_EN, &BEAT_INTERVAL_JA),
+        show: Show::Beats,
+    },
+    Spec {
+        id: BeatOrigin,
+        en: "Beat Origin (s)",
+        ja: "基準拍 (秒)",
+        kind: Kind::Number(-2.0, 2.0, 0.0, 3),
+        show: Show::Beats,
+    },
+    Spec {
+        id: SetBeatOrigin,
+        en: "Set Beat Origin Here",
+        ja: "ここを基準拍に",
+        kind: Kind::Button,
+        show: Show::Beats,
+    },
+    Spec {
+        id: SharedEventStart,
+        en: "Shared Event Start",
+        ja: "共通イベントの開始",
+        kind: Kind::Menu(
+            &["On Beat", "Random Delay"],
+            &["拍に合わせる", "ばらつきあり"],
+        ),
+        show: Show::BeatEvents,
     },
     Spec {
         id: Duration,
@@ -785,7 +869,9 @@ impl Kind {
             Kind::Number(min, max, default, _)
             | Kind::Percent(min, max, default, _)
             | Kind::Integer(min, max, default) => (min, max, default),
-            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => (0.0, 0.0, 0.0),
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Button | Kind::Graph => {
+                (0.0, 0.0, 0.0)
+            }
         }
     }
 }
@@ -841,7 +927,7 @@ pub(crate) fn register(
         let (min, max) = spec.valid_range();
         let default = spec.initial_value();
         let mut flags = match spec.kind {
-            Kind::Menu(..) | Kind::Reset => {
+            Kind::Menu(..) | Kind::Button => {
                 ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY
             }
             Kind::GroupStart { collapsed: true } => ae::ParamFlag::START_COLLAPSED,
@@ -851,6 +937,10 @@ pub(crate) fn register(
             && matches!(
                 spec.id,
                 Frequency
+                    | Tempo
+                    | BeatInterval
+                    | BeatOrigin
+                    | SharedEventStart
                     | Duration
                     | Probability
                     | Attack
@@ -873,6 +963,15 @@ pub(crate) fn register(
         }
         if matches!(spec.id, Octaves | ShutterSamples) {
             flags |= ae::ParamFlag::CANNOT_INTERP | ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
+        }
+        if matches!(spec.id, Tempo | BeatOrigin) {
+            flags |= ae::ParamFlag::CANNOT_TIME_VARY;
+        }
+        if matches!(
+            spec.id,
+            SpeedUnit | Tempo | BeatInterval | BeatOrigin | SharedEventStart
+        ) {
+            flags |= ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
         }
         let invisible = !shown(spec.show, |id| {
             Ok::<_, ae::Error>(id.spec().initial_value())
@@ -918,7 +1017,7 @@ pub(crate) fn register(
                     .ok_or(ae::Error::InvalidIndex)?
                     .type_ = group_type;
             }
-            Kind::Reset => {
+            Kind::Button => {
                 let def = ae::ButtonDef::setup(|button| {
                     button.set_label(spec.en);
                 });
@@ -999,7 +1098,7 @@ fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
         Kind::Menu(..) => f64::from(param.as_popup()?.value()),
         Kind::Integer(..) => f64::from(param.as_slider()?.value()),
         Kind::Number(..) | Kind::Percent(..) => param.as_float_slider()?.value(),
-        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => {
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Button | Kind::Graph => {
             return Err(ae::Error::InvalidParms);
         }
     };
@@ -1187,10 +1286,25 @@ fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E
         0 => v(LegacyOctaves)? as u32,
         value => value,
     };
+    let (frequency, beat) = if v(SpeedUnit)? == BPM_UNIT {
+        let index = v(BeatInterval)? as usize - 1;
+        let (numerator, denominator) = BEAT_INTERVALS[index];
+        (
+            v(Tempo)? * f64::from(denominator) / (60.0 * f64::from(numerator)),
+            Some(BeatTiming {
+                origin_seconds: v(BeatOrigin)?,
+                on_beat: v(SharedEventStart)? == 1.0,
+            }),
+        )
+    } else {
+        // 既存の Hz プロジェクトと同じ精度で位相を求める。
+        (f64::from(v(Frequency)? as f32), None)
+    };
     Ok(Motion {
         mode: mode(v(Mode)? as i32),
         amount,
-        frequency: v(Frequency)? as f32,
+        frequency,
+        beat,
         duration: percent(Duration)?,
         probability: percent(Probability)?,
         attack: percent(Attack)?,
@@ -1249,6 +1363,7 @@ fn mode(value: i32) -> Mode {
 
 fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
     let time_mode = || v(Mode).map(|value| mode(value as i32));
+    let events = || time_mode().map(|mode| matches!(mode, Mode::Burst | Mode::Hold | Mode::Spike));
     Ok(match show {
         Always => true,
         Never => false,
@@ -1256,15 +1371,18 @@ fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
         SlidePixels => v(SlideUnit)? != PERCENT_SLIDE_UNIT,
         SlidePercent => v(SlideUnit)? == PERCENT_SLIDE_UNIT,
         Animated => time_mode()? != Mode::Static,
+        Show::Hertz => time_mode()? != Mode::Static && v(SpeedUnit)? != BPM_UNIT,
+        Show::Beats => time_mode()? != Mode::Static && v(SpeedUnit)? == BPM_UNIT,
+        Show::BeatEvents => events()? && v(SpeedUnit)? == BPM_UNIT,
         Wiggle => time_mode()? == Mode::Wiggle,
-        Events => matches!(time_mode()?, Mode::Burst | Mode::Hold | Mode::Spike),
+        Events => events()?,
         Impulses => matches!(time_mode()?, Mode::Burst | Mode::Spike),
     })
 }
 
 fn reset_fields(parameter_index: usize) -> Option<&'static [Spec]> {
     let index = parameter_index.checked_sub(1)?;
-    if !matches!(SPECS.get(index)?.kind, Kind::Reset) {
+    if !matches!(SPECS.get(index)?.kind, Kind::Button) {
         return None;
     }
     let before = &SPECS[..index];
@@ -1384,7 +1502,7 @@ fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Resul
     if spec.id == LegacyOctaves
         || matches!(
             spec.kind,
-            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Button | Kind::Graph
         )
     {
         return Ok(());
@@ -1404,7 +1522,7 @@ fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Resul
         Kind::Number(..) | Kind::Percent(..) => {
             param.as_float_slider_mut()?.set_value(value);
         }
-        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => unreachable!(),
+        Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Button | Kind::Graph => unreachable!(),
     }
     Ok(())
 }
@@ -1424,20 +1542,31 @@ pub(crate) fn may_change_visibility(parameter_index: usize) -> bool {
     parameter_index
         .checked_sub(1)
         .and_then(|index| SPECS.get(index))
-        .is_some_and(|spec| matches!(spec.kind, Kind::Menu(..) | Kind::Reset))
+        .is_some_and(|spec| matches!(spec.kind, Kind::Menu(..) | Kind::Button))
 }
 
 pub(crate) fn parameter_changed(
     params: &mut ae::Parameters<Id>,
     parameter_index: usize,
+    seconds: f64,
 ) -> Result<(), ae::Error> {
-    if params.index(Preset) == Some(parameter_index) {
+    if params.index(SetBeatOrigin) == Some(parameter_index) {
+        write_value(params, *BeatOrigin.spec(), checked(BeatOrigin, seconds))?;
+    } else if params.index(Preset) == Some(parameter_index) {
         let selection = ae_value(params, Preset)? as i32;
         if let Some(values) = preset_values(selection) {
-            for &spec in SPECS
-                .iter()
-                .filter(|spec| !matches!(spec.id, Preset | Amount))
-            {
+            for &spec in SPECS.iter().filter(|spec| {
+                !matches!(
+                    spec.id,
+                    Preset
+                        | Amount
+                        | SpeedUnit
+                        | Tempo
+                        | BeatInterval
+                        | BeatOrigin
+                        | SharedEventStart
+                )
+            }) {
                 let value = values
                     .iter()
                     .find(|(id, _)| *id == spec.id)
@@ -1533,6 +1662,7 @@ mod tests {
                     ae::ParamType::FloatSlider
                 }
                 Kind::Graph => ae::ParamType::NoData,
+                Kind::Button => ae::ParamType::Button,
                 _ => continue,
             };
             raw[index].param_type = type_.into();
@@ -1555,7 +1685,7 @@ mod tests {
 
     fn select_preset(params: &mut ae::Parameters<Id>, selection: i32) {
         set_menu(params, Preset, selection);
-        parameter_changed(params, Preset.parameter_index()).unwrap();
+        parameter_changed(params, Preset.parameter_index(), 0.0).unwrap();
     }
 
     fn set_slider(params: &mut ae::Parameters<Id>, id: Id, value: i32) {
@@ -1574,6 +1704,98 @@ mod tests {
 
     fn read_params(params: &ae::Parameters<Id>) -> Settings {
         read(|id| ae_value(params, id)).unwrap()
+    }
+
+    #[test]
+    fn beat_intervals_reproduce_the_equivalent_hz_render() {
+        with_params(|params| {
+            select_preset(params, 3);
+            set_menu(params, SharedEventStart, 2);
+            let slide =
+                |settings: Settings, seconds| settings.prepare(seconds, BOUNDS, [1.0; 2]).slide;
+            for (interval, hz) in [(6, 2.0), (8, 1.0), (3, 6.0), (2, 8.0)] {
+                set_menu(params, SpeedUnit, 1);
+                set_float(params, Frequency, hz);
+                let hertz = read_params(params);
+                set_menu(params, SpeedUnit, 2);
+                set_menu(params, BeatInterval, interval);
+                let beats = read_params(params);
+                assert_eq!(beats.motion.frequency, hz);
+                for seconds in [2.21, -0.375, 0.25, 0.08, 0.69, 2.21] {
+                    assert_eq!(slide(hertz, seconds), slide(beats, seconds));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn beat_settings_survive_presets_and_reset_with_time_settings() {
+        with_params(|params| {
+            set_menu(params, SpeedUnit, 2);
+            set_float(params, Tempo, 150.0);
+            set_menu(params, BeatInterval, 4);
+            set_menu(params, SharedEventStart, 2);
+            let visible = |params: &ae::Parameters<Id>, id: Id| {
+                shown(id.spec().show, |id| ae_value(params, id)).unwrap()
+            };
+            // A supervised button callback supplies the current effect time.
+            parameter_changed(params, SetBeatOrigin.parameter_index(), -0.125).unwrap();
+            assert!(visible(params, BeatOrigin));
+            assert!(!visible(params, SharedEventStart));
+            select_preset(params, 3);
+            assert!(visible(params, SharedEventStart));
+            assert!(!visible(params, Frequency));
+            let motion = read_params(params).motion;
+            let beat = motion.beat.unwrap();
+            assert_eq!(motion.frequency, 5.0);
+            assert_eq!(beat.origin_seconds, -0.125);
+            assert!(!beat.on_beat);
+            set_menu(params, SpeedUnit, 1);
+            assert!(visible(params, Frequency));
+            assert!(!visible(params, Tempo));
+            assert!((read_params(params).motion.frequency - 2.2).abs() < 1e-6);
+            set_menu(params, SpeedUnit, 2);
+            assert_eq!(
+                read_params(params).motion.beat.unwrap().origin_seconds,
+                -0.125
+            );
+
+            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
+            assert_eq!(read_params(params).motion.mode, Mode::Static);
+            assert!(!visible(params, SpeedUnit));
+            assert!(!visible(params, BeatOrigin));
+            assert!(read_params(params).motion.beat.is_none());
+            set_menu(params, Mode, 2);
+            set_menu(params, SpeedUnit, 2);
+            let reset = read_params(params).motion;
+            assert_eq!(reset.frequency, 2.0);
+            assert_eq!(reset.beat.unwrap().origin_seconds, 0.0);
+            assert!(reset.beat.unwrap().on_beat);
+        });
+    }
+
+    #[cfg(all(windows, feature = "cuda"))]
+    #[test]
+    fn premiere_gpu_uses_the_selected_beat_origin_and_division() {
+        let settings = read(|id| {
+            let value = match id {
+                Mode => premiere_gpu_value(id, 2.0),         // Hold
+                SpeedUnit => premiere_gpu_value(id, 1.0),    // BPM
+                BeatInterval => premiere_gpu_value(id, 3.0), // Half a beat
+                BeatOrigin => premiere_gpu_value(id, 0.125),
+                Sync => premiere_gpu_value(id, 100.0),
+                Duration => premiere_gpu_value(id, 25.0),
+                SlideX => premiere_gpu_value(id, 10.0),
+                _ => id.spec().initial_value(),
+            };
+            Ok::<_, std::convert::Infallible>(value)
+        })
+        .unwrap();
+        let slide = |seconds| settings.prepare(seconds, BOUNDS, [1.0; 2]).slide[0];
+        assert_ne!(slide(0.125), 0.0);
+        assert_eq!(slide(0.25), 0.0);
+        assert_ne!(slide(0.375), 0.0);
+        assert_ne!(slide(-0.125), 0.0);
     }
 
     #[test]
@@ -1691,7 +1913,7 @@ mod tests {
                 (2, [SlidePercentX, SlidePercentY], [240.0, -270.0]),
             ] {
                 set_menu(params, SlideUnit, unit);
-                parameter_changed(params, SlideUnit.parameter_index()).unwrap();
+                parameter_changed(params, SlideUnit.parameter_index(), 0.0).unwrap();
                 let plan = read_params(params).prepare(0.0, BOUNDS, [1.0; 2]);
                 assert_eq!(plan.slide, expected);
                 for id in [SlideX, SlideY, SlidePercentX, SlidePercentY] {
@@ -1701,7 +1923,7 @@ mod tests {
                     assert_eq!(flags, 0);
                 }
             }
-            parameter_changed(params, SlideReset.parameter_index()).unwrap();
+            parameter_changed(params, SlideReset.parameter_index(), 0.0).unwrap();
             assert_eq!(ae_value(params, SlideUnit).unwrap(), 1.0);
             assert!(
                 read_params(params)
@@ -1725,7 +1947,7 @@ mod tests {
             set_float(params, Amount, 42.0);
             set_float(params, Degrees, 42.0);
             assert_eq!(read_params(params).motion.mode, Mode::Wiggle);
-            parameter_changed(params, TimeReset.parameter_index()).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
             let still = read_params(params);
             assert_eq!(still.motion.mode, Mode::Static);
             assert_eq!(
@@ -1735,7 +1957,7 @@ mod tests {
             assert_eq!(still.rotation.value.degrees, 42.0);
             let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
             assert_eq!(flags, 0);
-            parameter_changed(params, SlideReset.parameter_index()).unwrap();
+            parameter_changed(params, SlideReset.parameter_index(), 0.0).unwrap();
             let after = read_params(params);
             assert_eq!(after.slide.value.distance, SlideDistance::Pixels([0.0; 2]));
             assert_eq!(after.rotation.value.degrees, 42.0);
@@ -1754,7 +1976,7 @@ mod tests {
             set_float(params, ShutterPhase, 40.0);
             set_slider(params, ShutterSamples, 16);
 
-            parameter_changed(params, MotionBlurReset.parameter_index()).unwrap();
+            parameter_changed(params, MotionBlurReset.parameter_index(), 0.0).unwrap();
             let shutter = [ShutterAngle, ShutterPhase, ShutterSamples];
             assert_eq!(
                 shutter.map(|id| ae_value(params, id).unwrap()),
@@ -1785,7 +2007,7 @@ mod tests {
                     .prepare(0.0, BOUNDS, [1.0; 2])
                     .identity()
             );
-            parameter_changed(params, RgbReset.parameter_index()).unwrap();
+            parameter_changed(params, RgbReset.parameter_index(), 0.0).unwrap();
             let after = read_params(params);
             assert!(!after.follows_slide());
             assert!(after.prepare(0.0, BOUNDS, [1.0; 2]).identity());
@@ -1888,7 +2110,7 @@ mod tests {
             assert_eq!(ae_value(params, Octaves).unwrap(), 4.0);
             assert_eq!(ae_value(params, LegacyOctaves).unwrap(), 4.0);
 
-            parameter_changed(params, TimeReset.parameter_index()).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
             set_menu(params, Mode, 1);
             assert_eq!(ae_value(params, Octaves).unwrap(), 2.0);
             assert_eq!(ae_value(params, LegacyOctaves).unwrap(), 4.0);
@@ -1919,7 +2141,7 @@ mod tests {
     #[test]
     fn typed_values_beyond_the_slider_range_affect_the_render() {
         with_params(|params| {
-            parameter_changed(params, TimeReset.parameter_index()).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
             set_float(params, SlideX, 4100.0);
             let after = read_params(params);
             let read = |x, _| [x as f32, 0.0, 0.0, 1.0];

@@ -14,12 +14,20 @@ pub enum Mode {
     Static,
 }
 
+/// 拍グリッドの基準時刻と、共通イベントの開始を拍に揃えるか。
+#[derive(Clone, Copy, Debug)]
+pub struct BeatTiming {
+    pub origin_seconds: f64,
+    pub on_beat: bool,
+}
+
 /// 強さは 1.0 が 100%。確率などの比率は 0.0〜1.0。時刻は秒、速度は Hz。
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
     pub mode: Mode,
     pub amount: f32,
-    pub frequency: f32,
+    pub frequency: f64,
+    pub beat: Option<BeatTiming>,
     pub duration: f32,
     pub probability: f32,
     pub attack: f32,
@@ -37,6 +45,7 @@ impl Default for Motion {
             mode: Mode::Wiggle,
             amount: 1.0,
             frequency: 3.0,
+            beat: None,
             duration: 0.6,
             probability: 1.0,
             attack: 0.15,
@@ -517,12 +526,14 @@ impl Motion {
         if self.mode == Mode::Static {
             return 1.0;
         }
-        let phase = seconds * f64::from(self.frequency);
+        let origin = self.beat.map_or(0.0, |beat| beat.origin_seconds);
+        let phase = (seconds - origin) * self.frequency;
+        let on_beat = self.beat.is_some_and(|beat| beat.on_beat);
         let seed = self.seed as u32;
         let lane_seed = seed
             .wrapping_add(seed_offset as u32)
             .wrapping_add(lane.wrapping_mul(0x9e37_79b9));
-        let evaluate = |phase, timing_seed| {
+        let evaluate = |phase, timing_seed, on_beat| {
             if self.mode == Mode::Wiggle {
                 let mut result = 0.0;
                 let mut weight = 1.0;
@@ -549,23 +560,39 @@ impl Motion {
                 if self.probability == 0.0 || random(tick, timing_seed) > self.probability {
                     return 0.0;
                 }
-                let delay = (1.0 - self.duration)
-                    * self.randomness
-                    * random(tick, timing_seed ^ 0x517c_c1b7);
+                let delay = if on_beat {
+                    0.0
+                } else {
+                    (1.0 - self.duration)
+                        * self.randomness
+                        * random(tick, timing_seed ^ 0x517c_c1b7)
+                };
                 let position = ((phase - phase.floor()) as f32 - delay) / self.duration;
                 self.event_envelope(position)
                     .map_or(0.0, |envelope| self.amplitude(tick, lane_seed) * envelope)
             }
         };
+        let shared = || {
+            let mut phase = phase;
+            if on_beat && self.mode != Mode::Wiggle {
+                // 小数秒の丸めで拍の境界をわずかに下回る場合は、拍上として扱う。
+                let tick = phase.round();
+                let error = 4.0 * f64::EPSILON * seconds.abs().max(origin.abs()) * self.frequency;
+                if (phase - tick).abs() <= error {
+                    phase = tick;
+                }
+            }
+            evaluate(phase, seed, on_beat)
+        };
         if self.sync == 1.0 {
-            evaluate(phase, seed)
+            shared()
         } else {
             let offset = f64::from(random(0, lane_seed));
-            let independent = evaluate(phase * f64::from(rate) + offset, lane_seed);
+            let independent = evaluate(phase * f64::from(rate) + offset, lane_seed, false);
             if self.sync == 0.0 {
                 independent
             } else {
-                mix(independent, evaluate(phase, seed), self.sync)
+                mix(independent, shared(), self.sync)
             }
         }
     }
