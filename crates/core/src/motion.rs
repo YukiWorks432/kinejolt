@@ -1,4 +1,5 @@
 use crate::{Edge, FramePlan, Rect};
+use crate::{RenderPlan, Transform};
 
 const SLIDE_X_LANE: u32 = 0;
 const SCALE_LANE: u32 = 3;
@@ -240,6 +241,102 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Shutter {
+    pub angle: f64,
+    pub phase: f64,
+    pub samples: u32,
+}
+
+impl Shutter {
+    pub const MAX_SAMPLES: u32 = 32;
+
+    /// 引数と戻り値は同じ単位。逆再生ではフレーム間隔も負になる。
+    pub fn offsets(self, frame_step: f64) -> impl Iterator<Item = f64> {
+        let count = if self.angle > 0.0 && frame_step != 0.0 {
+            self.samples
+        } else {
+            0
+        };
+        (0..count).map(move |index| {
+            let fraction = (f64::from(index) + 0.5) / f64::from(self.samples);
+            (self.phase + self.angle * fraction) * frame_step / 360.0
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TransformSample {
+    pub seconds: f64,
+    pub motion: Motion,
+    pub slide: Operator<Slide>,
+    pub rotation: Operator<Rotation>,
+    pub scale: Operator<Scale>,
+}
+
+impl TransformSample {
+    fn prepare(self, bounds: Rect, slide_reference_size: [f32; 2], preview: [f32; 2]) -> Transform {
+        let motion = self.motion;
+        let degrees = neutral(self.rotation.value.degrees);
+        let rotation = degrees
+            * self
+                .rotation
+                .signal(motion, self.seconds, 2, degrees != 0.0);
+        let radians = neutral(rotation % 360.0).to_radians();
+
+        let scale = self.scale.value;
+        let grow = neutral(scale.grow);
+        let shrink = neutral(scale.shrink);
+        let scale_signal = self.scale.signal(
+            motion,
+            self.seconds,
+            SCALE_LANE,
+            grow != 0.0 || shrink != 0.0,
+        );
+        let scale_range = if motion.mode == Mode::Static {
+            grow - shrink
+        } else if scale_signal >= 0.0 {
+            grow
+        } else {
+            shrink
+        };
+        let inverse_zoom = (1.0 + neutral(scale_range * scale_signal))
+            .max(0.01)
+            .recip();
+
+        let (rot_sin, rot_cos) = radians.sin_cos();
+        let sin_x = rot_sin * preview[0] / preview[1];
+        let sin_y = rot_sin * preview[1] / preview[0];
+        let [rx, ry] = position(bounds, self.rotation.value.center);
+        let [sx, sy] = position(bounds, scale.center);
+
+        let slide = SlideSample {
+            seconds: self.seconds,
+            motion,
+            slide: self.slide,
+        };
+        Transform {
+            slide: slide.offset(slide_reference_size, preview),
+            inverse_rotation: [
+                rot_cos * inverse_zoom,
+                sin_x * inverse_zoom,
+                sin_y * inverse_zoom,
+            ],
+            transform_offset: [
+                ((1.0 - rot_cos) * rx - sin_x * ry) * inverse_zoom + (1.0 - inverse_zoom) * sx,
+                (sin_y * rx + (1.0 - rot_cos) * ry) * inverse_zoom + (1.0 - inverse_zoom) * sy,
+            ],
+        }
+    }
+}
+
+fn position(bounds: Rect, center: [f32; 2]) -> [f32; 2] {
+    [
+        bounds.left as f32 + bounds.width() as f32 * center[0],
+        bounds.top as f32 + bounds.height() as f32 * center[1],
+    ]
+}
+
 impl Settings {
     /// 描画と同じ水平スライド・拡縮の時間変調を、効果の強さを掛ける前の値で返す。
     pub fn time_signals(&self, seconds: f64) -> [f32; 2] {
@@ -282,6 +379,31 @@ impl Settings {
         }
     }
 
+    pub fn prepare_frame(
+        &self,
+        seconds: f64,
+        bounds: Rect,
+        slide_reference_size: [f32; 2],
+        preview: [f32; 2],
+        follow_samples: Option<[SlideSample; 2]>,
+        shutter_samples: &[TransformSample],
+    ) -> RenderPlan {
+        let frame = self.prepare_sampled(
+            seconds,
+            bounds,
+            slide_reference_size,
+            preview,
+            follow_samples,
+        );
+        RenderPlan::new(
+            frame,
+            shutter_samples
+                .iter()
+                .map(|sample| sample.prepare(bounds, slide_reference_size, preview))
+                .collect(),
+        )
+    }
+
     pub fn prepare_sampled(
         &self,
         seconds: f64,
@@ -291,26 +413,14 @@ impl Settings {
         follow_samples: Option<[SlideSample; 2]>,
     ) -> FramePlan {
         let motion = self.motion;
-        let degrees = neutral(self.rotation.value.degrees);
-        let rotation = degrees * self.rotation.signal(motion, seconds, 2, degrees != 0.0);
-        let radians = neutral(rotation % 360.0).to_radians();
-
-        let scale = self.scale.value;
-        let grow = neutral(scale.grow);
-        let shrink = neutral(scale.shrink);
-        let scale_signal =
-            self.scale
-                .signal(motion, seconds, SCALE_LANE, grow != 0.0 || shrink != 0.0);
-        let scale_range = if motion.mode == Mode::Static {
-            grow - shrink
-        } else if scale_signal >= 0.0 {
-            grow
-        } else {
-            shrink
-        };
-        let inverse_zoom = (1.0 + neutral(scale_range * scale_signal))
-            .max(0.01)
-            .recip();
+        let transform = TransformSample {
+            seconds,
+            motion,
+            slide: self.slide,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+        .prepare(bounds, slide_reference_size, preview);
         let rgb = self.rgb.value;
         let scales = rgb.scale.map(|value| neutral(value - 1.0));
         let distances = rgb.shift.map(neutral);
@@ -339,21 +449,6 @@ impl Settings {
             let b = after.offset(slide_reference_size, preview);
             [(b[0] - a[0]) * factor, (b[1] - a[1]) * factor]
         };
-        let (rot_sin, rot_cos) = radians.sin_cos();
-        let sin_x = rot_sin * preview[0] / preview[1];
-        let sin_y = rot_sin * preview[1] / preview[0];
-        let position = |center: [f32; 2]| {
-            [
-                bounds.left as f32 + bounds.width() as f32 * center[0],
-                bounds.top as f32 + bounds.height() as f32 * center[1],
-            ]
-        };
-        let [rx, ry] = position(self.rotation.value.center);
-        let [sx, sy] = position(scale.center);
-        let transform_offset = [
-            ((1.0 - rot_cos) * rx - sin_x * ry) * inverse_zoom + (1.0 - inverse_zoom) * sx,
-            (sin_y * rx + (1.0 - rot_cos) * ry) * inverse_zoom + (1.0 - inverse_zoom) * sy,
-        ];
         let radius = neutral(self.blur.value.radius);
         let blur = neutral(radius * self.blur.signal(motion, seconds, 5, radius != 0.0).abs());
         let (blur_sin, blur_cos) = self.blur.value.direction.to_radians().sin_cos();
@@ -369,16 +464,10 @@ impl Settings {
         FramePlan {
             bounds,
             edge: self.edge as u32,
-            slide: self
-                .slide_sample(seconds)
-                .offset(slide_reference_size, preview),
-            inverse_rotation: [
-                rot_cos * inverse_zoom,
-                sin_x * inverse_zoom,
-                sin_y * inverse_zoom,
-            ],
-            transform_offset,
-            rgb_center: position(rgb.center),
+            slide: transform.slide,
+            inverse_rotation: transform.inverse_rotation,
+            transform_offset: transform.transform_offset,
+            rgb_center: position(bounds, rgb.center),
             rgb_inverse_scale: scales
                 .map(|scale| (1.0 + neutral(scale * rgb_signal)).max(0.01).recip()),
             rgb_offset_x: std::array::from_fn(|i| {

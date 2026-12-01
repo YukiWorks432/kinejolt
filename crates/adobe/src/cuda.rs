@@ -1,5 +1,5 @@
 use crate::ae;
-use kinejolt_core::{FramePlan, Rect};
+use kinejolt_core::{FramePlan, Rect, RenderPlan, Shutter, Transform};
 use std::ffi::{CStr, c_void};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::FreeLibrary;
@@ -152,6 +152,15 @@ pub(crate) struct Image {
 const _: () = assert!(std::mem::size_of::<Image>() == 40);
 const _: () = assert!(std::mem::size_of::<FramePlan>() == 128);
 
+#[repr(C)]
+struct ShutterTransforms {
+    count: u32,
+    transforms: [Transform; Shutter::MAX_SAMPLES as usize],
+}
+
+const _: () = assert!(std::mem::size_of::<Transform>() == 28);
+const _: () = assert!(std::mem::size_of::<ShutterTransforms>() == 900);
+
 impl Image {
     pub(crate) fn new(
         address: Handle,
@@ -225,9 +234,16 @@ impl Kernel {
         &self,
         mut input: Image,
         mut output: Image,
-        mut plan: FramePlan,
+        plan: &RenderPlan,
     ) -> Result<(), Failure> {
         let _current = self.driver.enter(self.context as Handle)?;
+        let mut frame = plan.frame();
+        let transforms = plan.transforms();
+        let mut shutter = ShutterTransforms {
+            count: transforms.len() as u32,
+            transforms: [Transform::default(); Shutter::MAX_SAMPLES as usize],
+        };
+        shutter.transforms[..transforms.len()].copy_from_slice(transforms);
         let mut intermediate = Image {
             address: 0,
             stride: 0,
@@ -261,7 +277,7 @@ impl Kernel {
                     &mut [
                         (&raw mut input).cast(),
                         (&raw mut intermediate).cast(),
-                        (&raw mut plan).cast(),
+                        (&raw mut frame).cast(),
                     ],
                 )?;
             }
@@ -272,9 +288,10 @@ impl Kernel {
                 &mut [
                     (&raw mut input).cast(),
                     (&raw mut output).cast(),
-                    (&raw mut plan).cast(),
+                    (&raw mut frame).cast(),
                     (&raw mut identity).cast(),
                     (&raw mut intermediate).cast(),
+                    (&raw mut shutter).cast(),
                 ],
             )
         })();

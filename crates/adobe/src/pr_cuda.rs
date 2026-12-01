@@ -148,6 +148,26 @@ unsafe extern "C" fn render(
                     .unwrap_or_else(|_| settings.slide_sample(seconds))
             })
         });
+        let seconds = time as f64 / tick_rate as f64;
+        let shutter = controls::shutter_samples(
+            &settings,
+            render.render_ticks_per_frame() as f64,
+            |id| param(id, time),
+            |offset| {
+                let ticks = time
+                    .checked_add(offset.round() as i64)
+                    .ok_or(pr::Error::InvalidParms)?;
+                controls::read_transform_sample(seconds + offset / tick_rate as f64, |id| {
+                    param(id, ticks)
+                })
+            },
+        )?;
+        let sampled = controls::SampledFrame {
+            settings,
+            seconds,
+            follow,
+            shutter,
+        };
         let format = ppix.pixel_format(frame)?;
         let cuda_format = match format {
             pr::PixelFormat::GpuBgra4444_32f => cuda::Format::PrBgraF32,
@@ -164,13 +184,7 @@ unsafe extern "C" fn render(
         let (x, y) = render.downsample_factor();
         let scale = [x, y].map(preview_multiplier);
         // 入力 PPix の全寸法をプレビュー倍率で戻し、px と同じ座標系に揃える。
-        let plan = settings.prepare_sampled(
-            time as f64 / tick_rate as f64,
-            rect,
-            rect.unscaled_size(scale),
-            scale,
-            follow,
-        );
+        let plan = sampled.prepare(rect, rect.unscaled_size(scale), scale);
         let make_image = |frame| {
             cuda::Image::new(
                 gpu.gpu_ppix_data(frame)?,
@@ -192,7 +206,7 @@ unsafe extern "C" fn render(
             render.render_field_type(),
         )?;
         let result = make_image(output)
-            .and_then(|image| kernel.render(input, image, plan).map_err(pr_error));
+            .and_then(|image| kernel.render(input, image, &plan).map_err(pr_error));
         if result.is_err() {
             let _ = ppix.dispose(output);
         } else {
