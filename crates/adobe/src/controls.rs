@@ -1279,14 +1279,17 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
     Some(match selection {
         2 => &[
             (Mode, 1.0),
-            (Frequency, 1.7),
+            (Frequency, 0.5),
             (Octaves, 4.0),
-            (Randomness, 55.0),
-            (Sync, 65.0),
+            (Randomness, 0.0),
+            (Minimum, 0.0),
             (SlideUnit, PERCENT_SLIDE_UNIT),
-            (SlidePercentX, 1.5),
-            (SlidePercentY, 2.0),
-            (Degrees, 1.2),
+            (SlidePercentX, 5.0),
+            (SlidePercentY, 5.0),
+            (Degrees, 1.5),
+            (ZoomSize, 1.0),
+            (ZoomShrink, 1.0),
+            (ShutterSamples, 32.0),
         ],
         3 => &[
             (Mode, 2.0),
@@ -1320,11 +1323,13 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (BlueScale, 94.0),
         ],
         5 => &[
-            (Mode, 3.0),
+            (Mode, 1.0),
             (Frequency, 7.5),
             (Duration, 28.0),
             (Probability, 70.0),
-            (Minimum, 75.0),
+            (Octaves, 3.0),
+            (Randomness, 100.0),
+            (Minimum, 100.0),
             (Sync, 100.0),
             (SlideUnit, PERCENT_SLIDE_UNIT),
             (SlidePercentX, 50.0),
@@ -1332,8 +1337,10 @@ fn preset_values(selection: i32) -> Option<&'static [(Id, f64)]> {
             (ZoomSize, 100.0),
             (RedShift, -72.0),
             (BlueShift, 72.0),
-            (BlurSize, 100.0),
             (BlurAspect, 0.0),
+            (Ev, 0.5),
+            (ShutterAngle, 45.0),
+            (ShutterSamples, 32.0),
         ],
         6 => &[
             (Mode, 3.0),
@@ -1631,24 +1638,19 @@ mod tests {
         with_params(|params| {
             set_float(params, Amount, 42.0);
             set_float(params, Ev, 3.0);
-            set_float(params, BlurDirection, 45.0);
+            set_float(params, BlurSize, 25.0);
             select_preset(params, 5);
             assert_eq!(ae_value(params, Preset).unwrap(), 1.0);
             assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
-            assert_eq!(ae_value(params, Ev).unwrap(), 0.0);
-            assert!(ae_value(params, RedShift).unwrap() < 0.0);
-            assert!(ae_value(params, BlueShift).unwrap() > 0.0);
+            assert_eq!(ae_value(params, Ev).unwrap(), 0.5);
+            assert_eq!(ae_value(params, BlurSize).unwrap(), 0.0);
+            assert_eq!(ae_value(params, RedShift).unwrap(), -72.0);
+            assert_eq!(ae_value(params, BlueShift).unwrap(), 72.0);
             let flags = unsafe { params.get(RedShift).unwrap().as_ref().uu.change_flags };
             assert_eq!(flags, ae::ChangeFlag::CHANGED_VALUE.bits());
             let flags = unsafe { params.get(Amount).unwrap().as_ref().uu.change_flags };
             assert_eq!(flags, 0);
             let settings = read_params(params);
-            assert!((0..120).any(|frame| {
-                let [x, y, cross_x, cross_y] = settings
-                    .prepare(f64::from(frame) / 60.0, BOUNDS, [1.0; 2])
-                    .blur;
-                x > 0.0 && [y, cross_x, cross_y] == [0.0; 3]
-            }));
             assert!((0..120).any(|frame| {
                 settings
                     .prepare(f64::from(frame) / 60.0, BOUNDS, [1.0; 2])
@@ -1661,7 +1663,7 @@ mod tests {
             set_float(params, RedShift, 0.0);
             set_float(params, BlueShift, 0.0);
             set_float(params, ZoomSize, 0.0);
-            set_float(params, BlurSize, 0.0);
+            set_float(params, Ev, 0.0);
             let edited = read_params(params);
             assert!((0..120).all(|frame| {
                 edited
@@ -1744,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn shutter_reset_and_presets_restore_an_unblurred_exposure() {
+    fn shutter_settings_follow_the_selected_preset_or_group_reset() {
         with_params(|params| {
             set_float(params, Amount, 42.0);
             set_float(params, SlideX, 20.0);
@@ -1761,9 +1763,14 @@ mod tests {
             assert_eq!(ae_value(params, SlideX).unwrap(), 20.0);
             assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
 
-            set_float(params, ShutterAngle, 180.0);
-            select_preset(params, 5);
-            assert_eq!(ae_value(params, ShutterAngle).unwrap(), 0.0);
+            for (selection, expected) in [
+                (5, [45.0, -90.0, 32.0]),
+                (2, [0.0, -90.0, 32.0]),
+                (3, [0.0, -90.0, 8.0]),
+            ] {
+                select_preset(params, selection);
+                assert_eq!(shutter.map(|id| ae_value(params, id).unwrap()), expected);
+            }
         });
     }
 
@@ -1823,18 +1830,21 @@ mod tests {
                     .map(|p| p.slide[0].hypot(p.slide[1]))
                     .fold(0.0, f32::max)
             };
-            assert!((10.0..50.0).contains(&peak_slide(handheld)));
+            assert!((50.0..=96.0_f32.hypot(54.0) + 0.01).contains(&peak_slide(handheld)));
             assert!(peak_slide(quake) > 250.0);
             assert!(punch.iter().any(|plan| plan.inverse_rotation[0] < 0.6));
             assert!(bass.iter().any(|plan| plan.inverse_rotation[0] < 0.55));
             assert!(glitch.iter().any(|plan| plan.rgb_offset_x[0].abs() > 50.0));
             assert!(glitch.iter().any(|plan| plan.inverse_rotation[0] < 0.58));
-            assert!(glitch.iter().any(|plan| plan.blur[0] > 75.0));
-            for bursts in [punch, glitch] {
-                assert!(bursts.iter().any(|plan| plan.slide[0].abs() > 670.0));
-                assert!(bursts.iter().any(|plan| plan.slide[1].abs() > 375.0));
-                assert!(bursts.iter().filter(|p| p.identity()).count() > bursts.len() / 2);
+            assert!(glitch.iter().all(|plan| plan.blur == [0.0; 4]));
+            assert!(glitch.iter().any(|plan| plan.exposure > 1.1));
+            assert!(glitch.iter().any(|plan| plan.exposure < 0.9));
+            for plans in [punch, glitch] {
+                assert!(plans.iter().any(|plan| plan.slide[0].abs() > 670.0));
+                assert!(plans.iter().any(|plan| plan.slide[1].abs() > 375.0));
             }
+            assert!(punch.iter().filter(|p| p.identity()).count() > punch.len() / 2);
+            assert!(glitch.iter().filter(|p| !p.identity()).count() > glitch.len() / 2);
             assert!(film.windows(2).any(|pair| pair[0].slide != pair[1].slide));
             assert!(film.windows(2).any(|pair| pair[0].slide == pair[1].slide));
 
