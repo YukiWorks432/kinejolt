@@ -37,6 +37,83 @@ impl Rect {
     }
 }
 
+/// スライド・回転・拡縮をまとめた逆変換。CUDA と配置を共有する。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Transform {
+    pub slide: [f32; 2],
+    pub inverse_rotation: [f32; 3],
+    pub transform_offset: [f32; 2],
+}
+
+impl Transform {
+    fn input_point(self, x: i32, y: i32) -> [f32; 2] {
+        let dx = x as f32 + 0.5 - self.slide[0];
+        let dy = y as f32 + 0.5 - self.slide[1];
+        let [cos, sin_x, sin_y] = self.inverse_rotation;
+        [
+            self.transform_offset[0] + cos * dx + sin_x * dy,
+            self.transform_offset[1] - sin_y * dx + cos * dy,
+        ]
+    }
+}
+
+pub struct RenderPlan {
+    frame: FramePlan,
+    transforms: Vec<Transform>,
+}
+
+impl RenderPlan {
+    pub(crate) fn new(mut frame: FramePlan, mut transforms: Vec<Transform>) -> Self {
+        if let Some(first) = transforms.first().copied()
+            && transforms.iter().all(|&transform| transform == first)
+        {
+            frame.slide = first.slide;
+            frame.inverse_rotation = first.inverse_rotation;
+            frame.transform_offset = first.transform_offset;
+            transforms.clear();
+        }
+        Self { frame, transforms }
+    }
+
+    pub fn frame(&self) -> FramePlan {
+        self.frame
+    }
+
+    pub fn transforms(&self) -> &[Transform] {
+        &self.transforms
+    }
+
+    pub fn identity(&self) -> bool {
+        self.transforms.is_empty() && self.frame.identity()
+    }
+
+    pub fn blur_intermediate_bounds(&self, output: Rect) -> Option<Rect> {
+        self.frame.blur_bounds_for(output, &self.transforms)
+    }
+
+    pub fn pixel_with_blur(
+        &self,
+        x: i32,
+        y: i32,
+        read: impl Fn(i32, i32) -> Pixel,
+        intermediate: Option<(Rect, &[Pixel])>,
+    ) -> Pixel {
+        if self.transforms.is_empty() {
+            return self.frame.pixel_with_blur(x, y, read, intermediate);
+        }
+        let mut sum = [0.0; 4];
+        for &transform in &self.transforms {
+            let point = transform.input_point(x, y);
+            let pixel = self.frame.shade(point, &read, intermediate);
+            for (total, value) in sum.iter_mut().zip(pixel) {
+                *total += value;
+            }
+        }
+        sum.map(|value| value / self.transforms.len() as f32)
+    }
+}
+
 /// CUDA 側と共有するパラメータ配置。画像座標は左上境界を整数、画素中心を N + 0.5 とする。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -82,18 +159,26 @@ impl FramePlan {
         if self.identity() {
             return read(x, y);
         }
-        let point = self.input_point(x, y);
+        self.shade(self.transform().input_point(x, y), &read, intermediate)
+    }
+
+    fn shade(
+        self,
+        point: [f32; 2],
+        read: &impl Fn(i32, i32) -> Pixel,
+        intermediate: Option<(Rect, &[Pixel])>,
+    ) -> Pixel {
         if self.separated() {
             let mut pixel = [0.0_f32; 4];
             // 最大アルファにそろえ、各色の移動で広がった半透明の輪郭も保持する。
             for i in 0..3 {
-                let sample = self.filtered(self.channel_point(point, i), &read, intermediate);
+                let sample = self.filtered(self.channel_point(point, i), read, intermediate);
                 pixel[i] = sample[i] * self.exposure;
                 pixel[3] = pixel[3].max(sample[3]);
             }
             pixel
         } else {
-            let mut pixel = self.filtered(point, &read, intermediate);
+            let mut pixel = self.filtered(point, read, intermediate);
             for channel in &mut pixel[..3] {
                 *channel *= self.exposure;
             }
@@ -101,14 +186,12 @@ impl FramePlan {
         }
     }
 
-    fn input_point(self, x: i32, y: i32) -> [f32; 2] {
-        let dx = x as f32 + 0.5 - self.slide[0];
-        let dy = y as f32 + 0.5 - self.slide[1];
-        let [cos, sin_x, sin_y] = self.inverse_rotation;
-        [
-            self.transform_offset[0] + cos * dx + sin_x * dy,
-            self.transform_offset[1] - sin_y * dx + cos * dy,
-        ]
+    fn transform(self) -> Transform {
+        Transform {
+            slide: self.slide,
+            inverse_rotation: self.inverse_rotation,
+            transform_offset: self.transform_offset,
+        }
     }
 
     fn channel_point(self, point: [f32; 2], channel: usize) -> [f32; 2] {
@@ -122,6 +205,10 @@ impl FramePlan {
 
     /// 逆変換と第二軸のサンプルが参照する第一軸の領域。
     pub fn blur_intermediate_bounds(self, output: Rect) -> Option<Rect> {
+        self.blur_bounds_for(output, &[])
+    }
+
+    fn blur_bounds_for(self, output: Rect, transforms: &[Transform]) -> Option<Rect> {
         let [ax, ay, bx, by] = self.blur;
         if self.blur_blend() == 0.0
             || [ax, ay] == [0.0; 2]
@@ -136,18 +223,26 @@ impl FramePlan {
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
         let separated = self.separated();
-        for x in [output.left, output.right - 1] {
-            for y in [output.top, output.bottom - 1] {
-                let point = self.input_point(x, y);
-                for channel in 0..if separated { 3 } else { 1 } {
-                    let p = if separated {
-                        self.channel_point(point, channel)
-                    } else {
-                        point
-                    };
-                    for axis in 0..2 {
-                        min[axis] = min[axis].min(p[axis]);
-                        max[axis] = max[axis].max(p[axis]);
+        let original = [self.transform()];
+        let transforms = if transforms.is_empty() {
+            &original
+        } else {
+            transforms
+        };
+        for &transform in transforms {
+            for x in [output.left, output.right - 1] {
+                for y in [output.top, output.bottom - 1] {
+                    let point = transform.input_point(x, y);
+                    for channel in 0..if separated { 3 } else { 1 } {
+                        let p = if separated {
+                            self.channel_point(point, channel)
+                        } else {
+                            point
+                        };
+                        for axis in 0..2 {
+                            min[axis] = min[axis].min(p[axis]);
+                            max[axis] = max[axis].max(p[axis]);
+                        }
                     }
                 }
             }

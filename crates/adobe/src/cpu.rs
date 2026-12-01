@@ -1,5 +1,5 @@
 use crate::{ae, controls};
-use kinejolt_core::{FramePlan, Pixel, Rect, Settings, SlideSample};
+use kinejolt_core::{Pixel, Rect, RenderPlan, Settings, SlideSample};
 
 pub(crate) fn classic(
     input: ae::InData,
@@ -15,14 +15,8 @@ pub(crate) fn classic(
     } else {
         [input.width() as f32, input.height() as f32]
     };
-    let plan = settings.prepare_sampled(
-        seconds(input),
-        bounds,
-        source_size,
-        preview,
-        follow_samples(input, &settings, params),
-    );
-    render(input, source, output, plan)
+    let plan = sampled_frame(input, settings, params)?.prepare(bounds, source_size, preview);
+    render(input, source, output, &plan)
 }
 
 pub(crate) fn pre_render(
@@ -41,9 +35,8 @@ pub(crate) fn pre_render(
     };
     let requested = extra.output_request();
     let mut request = requested;
-    let time = seconds(input);
-    let samples = follow_samples(input, &settings, params);
-    let mut plan = settings.prepare_sampled(time, frame, source_size, preview, samples);
+    let sampled = sampled_frame(input, settings, params)?;
+    let mut plan = sampled.prepare(frame, source_size, preview);
     let identity = plan.identity();
     if !identity {
         // 反復や逆変換で、出力の部分矩形から離れた入力画素が必要になる。
@@ -72,15 +65,9 @@ pub(crate) fn pre_render(
                 right: sdk_bounds.right,
                 bottom: sdk_bounds.bottom,
             };
-            plan = settings.prepare_sampled(
-                time,
-                bounds,
-                bounds.unscaled_size(preview),
-                preview,
-                samples,
-            );
+            plan = sampled.prepare(bounds, bounds.unscaled_size(preview), preview);
         }
-        let bounds = plan.bounds;
+        let bounds = plan.frame().bounds;
         extra.set_max_result_rect(sdk_rect(bounds));
         let requested = ae::Rect::from(requested.rect);
         let left = requested.left.max(bounds.left);
@@ -104,10 +91,10 @@ pub(crate) fn smart(input: ae::InData, extra: &ae::SmartRenderExtra) -> Result<(
 
 pub(crate) fn smart_worlds(
     extra: &ae::SmartRenderExtra,
-    run: impl FnOnce(&mut ae::Layer, &mut ae::Layer, FramePlan) -> Result<(), ae::Error>,
+    run: impl FnOnce(&mut ae::Layer, &mut ae::Layer, &RenderPlan) -> Result<(), ae::Error>,
 ) -> Result<(), ae::Error> {
-    let plan = *extra
-        .pre_render_data::<FramePlan>()
+    let plan = extra
+        .pre_render_data::<RenderPlan>()
         .ok_or(ae::Error::BadCallbackParameter)?;
     let callbacks = extra.callbacks();
     let Some(mut source) = callbacks.checkout_layer_pixels(0)? else {
@@ -151,6 +138,45 @@ fn sdk_rect(rect: Rect) -> ae::Rect {
 
 pub(crate) fn seconds(input: ae::InData) -> f64 {
     f64::from(input.current_time()) / f64::from(input.time_scale().max(1))
+}
+
+fn sampled_frame(
+    input: ae::InData,
+    settings: Settings,
+    params: &ae::Parameters<controls::Id>,
+) -> Result<controls::SampledFrame, ae::Error> {
+    let seconds = seconds(input);
+    let scale = input.time_scale().max(1);
+    let step = input.time_step();
+    // 位相の最大 1 フレームと、角度の最大 2 フレームを加えても
+    // Adobe に渡す時刻が i32 を超えない範囲で、サブフレームの精度を上げる。
+    let extent = (u64::from(input.current_time().unsigned_abs())
+        + 3 * u64::from(step.unsigned_abs()))
+    .max(1);
+    let factor =
+        u64::from(96_000_u32.div_ceil(scale)).min((i32::MAX as u64 / extent).max(1)) as u32;
+    let scale = scale * factor;
+    let center = i64::from(input.current_time()) * i64::from(factor);
+    let step = step * factor as i32;
+    let shutter = controls::shutter_samples(
+        &settings,
+        f64::from(step),
+        |id| controls::ae_value(params, id),
+        |offset| {
+            let ticks = i32::try_from(center + offset.round() as i64)
+                .map_err(|_| ae::Error::BadCallbackParameter)?;
+            controls::read_transform_sample(seconds + offset / f64::from(scale), |id| {
+                controls::ae_value_at(params, id, ticks, step, scale)
+            })
+        },
+    )?;
+    let follow = follow_samples(input, &settings, params);
+    Ok(controls::SampledFrame {
+        settings,
+        seconds,
+        follow,
+        shutter,
+    })
 }
 
 fn follow_samples(
@@ -344,7 +370,7 @@ fn render(
     input: ae::InData,
     source: &ae::Layer,
     output: &mut ae::Layer,
-    plan: FramePlan,
+    plan: &RenderPlan,
 ) -> Result<(), ae::Error> {
     if output.width() == 0 || output.height() == 0 {
         return Ok(());
@@ -364,6 +390,7 @@ fn render(
             source_layout.format.decode(&source_bytes[range])
         })
     };
+    let frame = plan.frame();
     let intermediate = plan
         .blur_intermediate_bounds(destination.rect)
         .map(|rect| {
@@ -379,7 +406,7 @@ fn render(
                     input.interact().abort()?;
                 }
                 for x in rect.left..rect.right {
-                    pixels.push(plan.blur_intermediate_pixel(x, y, &read));
+                    pixels.push(frame.blur_intermediate_pixel(x, y, &read));
                 }
             }
             Ok::<_, ae::Error>((rect, pixels))

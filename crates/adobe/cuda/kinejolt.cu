@@ -11,6 +11,15 @@ struct FramePlan {
     float exposure;
 };
 
+struct Transform {
+    float slide[2], inverse_rotation[3], transform_offset[2];
+};
+
+struct ShutterTransforms {
+    unsigned int count;
+    Transform transforms[32];
+};
+
 struct Image {
     unsigned long long address;
     long long stride;
@@ -19,6 +28,8 @@ struct Image {
 };
 
 static_assert(sizeof(FramePlan) == 128, "FramePlan ABI");
+static_assert(sizeof(Transform) == 28, "Transform ABI");
+static_assert(sizeof(ShutterTransforms) == 900, "ShutterTransforms ABI");
 static_assert(sizeof(Image) == 40, "Image ABI");
 
 struct Pixel {
@@ -272,24 +283,13 @@ extern "C" __global__ void kinejolt_blur_first(Image input, Image intermediate, 
     write_pixel(intermediate, x, y, blur_first(input, plan, x + 0.5f, y + 0.5f), false);
 }
 
-extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan plan,
-    unsigned int identity, Image intermediate) {
-    int x = output.rect.left + (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int y = output.rect.top + (int)(blockIdx.y * blockDim.y + threadIdx.y);
-    if (x >= output.rect.right || y >= output.rect.bottom) return;
-    if (identity) {
-        write_pixel(output, x, y, raw_pixel(input, x, y, false), false);
-        return;
-    }
-
-    float dx = x + 0.5f - plan.slide[0];
-    float dy = y + 0.5f - plan.slide[1];
-    float px = plan.transform_offset[0] + plan.inverse_rotation[0] * dx + plan.inverse_rotation[1] * dy;
-    float py = plan.transform_offset[1] - plan.inverse_rotation[2] * dx + plan.inverse_rotation[0] * dy;
-    bool separated = false;
-    for (int i = 0; i < 3; ++i) {
-        separated |= plan.rgb_inverse_scale[i] != 1.0f || plan.rgb_offset_x[i] != 0.0f || plan.rgb_offset_y[i] != 0.0f;
-    }
+__device__ static Pixel shade(const Image& input, const Image& intermediate, const FramePlan& plan,
+    int x, int y, const float* slide, const float* inverse_rotation, const float* transform_offset,
+    bool separated) {
+    float dx = x + 0.5f - slide[0];
+    float dy = y + 0.5f - slide[1];
+    float px = transform_offset[0] + inverse_rotation[0] * dx + inverse_rotation[1] * dy;
+    float py = transform_offset[1] - inverse_rotation[2] * dx + inverse_rotation[0] * dy;
     Pixel color = {};
     if (separated) {
         for (int i = 0; i < 3; ++i) {
@@ -303,5 +303,35 @@ extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan 
         color = filtered(input, intermediate, plan, px, py);
     }
     for (int i = 0; i < 3; ++i) color.channels[i] *= plan.exposure;
+    return color;
+}
+
+extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan plan,
+    unsigned int identity, Image intermediate, const __grid_constant__ ShutterTransforms shutter) {
+    int x = output.rect.left + (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int y = output.rect.top + (int)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (x >= output.rect.right || y >= output.rect.bottom) return;
+    if (identity) {
+        write_pixel(output, x, y, raw_pixel(input, x, y, false), false);
+        return;
+    }
+
+    bool separated = false;
+    for (int i = 0; i < 3; ++i) {
+        separated |= plan.rgb_inverse_scale[i] != 1.0f || plan.rgb_offset_x[i] != 0.0f || plan.rgb_offset_y[i] != 0.0f;
+    }
+    Pixel color = {};
+    if (shutter.count == 0) {
+        color = shade(input, intermediate, plan, x, y, plan.slide, plan.inverse_rotation,
+            plan.transform_offset, separated);
+    } else {
+        for (unsigned int i = 0; i < shutter.count; ++i) {
+            const Transform& transform = shutter.transforms[i];
+            Pixel sample = shade(input, intermediate, plan, x, y, transform.slide,
+                transform.inverse_rotation, transform.transform_offset, separated);
+            for (int ch = 0; ch < 4; ++ch) color.channels[ch] += sample.channels[ch];
+        }
+        for (int ch = 0; ch < 4; ++ch) color.channels[ch] /= (float)shutter.count;
+    }
     write_pixel(output, x, y, color, true);
 }

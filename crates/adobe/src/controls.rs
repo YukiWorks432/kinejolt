@@ -1,8 +1,8 @@
 use crate::{ae, locale};
 use kinejolt_core::{
     Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, FOLLOW_SAMPLE_SECONDS,
-    Mode, Motion, Operator, Rotation, Scale, Settings, Slide as Translation, SlideDistance,
-    SlideSample, SpatialRgb,
+    Mode, Motion, Operator, Rect, RenderPlan, Rotation, Scale, Settings, Shutter,
+    Slide as Translation, SlideDistance, SlideSample, SpatialRgb, TransformSample,
 };
 
 #[repr(i32)]
@@ -101,6 +101,12 @@ pub(crate) enum Id {
     SlidePercentX = 1097,
     SlidePercentY = 1098,
     TimeGraph = 1099,
+    MotionBlurTopic = 1100,
+    ShutterAngle = 1101,
+    ShutterPhase = 1102,
+    ShutterSamples = 1103,
+    MotionBlurReset = 1104,
+    MotionBlurEnd = 1105,
 }
 use Id::*;
 
@@ -746,6 +752,30 @@ const SPECS: &[Spec] = &[
     },
     Spec::reset(EdgeReset),
     Spec::end(EdgeEnd),
+    Spec::topic(MotionBlurTopic, "Motion Blur", "モーションブラー"),
+    Spec {
+        id: ShutterAngle,
+        en: "Shutter Angle (deg)",
+        ja: "シャッター角 (deg)",
+        kind: Kind::Number(0.0, 720.0, 0.0, 1),
+        show: Always,
+    },
+    Spec {
+        id: ShutterPhase,
+        en: "Shutter Phase (deg)",
+        ja: "シャッター位相 (deg)",
+        kind: Kind::Number(-360.0, 360.0, -90.0, 1),
+        show: Always,
+    },
+    Spec {
+        id: ShutterSamples,
+        en: "Samples",
+        ja: "サンプル数",
+        kind: Kind::Integer(2.0, Shutter::MAX_SAMPLES as f64, 8.0),
+        show: Always,
+    },
+    Spec::reset(MotionBlurReset),
+    Spec::end(MotionBlurEnd),
 ];
 
 impl Kind {
@@ -841,7 +871,7 @@ pub(crate) fn register(
         if !matches!(spec.show, Always | Never) {
             flags |= ae::ParamFlag::SKIP_REVEAL_WHEN_UNHIDDEN;
         }
-        if spec.id == Octaves {
+        if matches!(spec.id, Octaves | ShutterSamples) {
             flags |= ae::ParamFlag::CANNOT_INTERP | ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
         }
         let invisible = !shown(spec.show, |id| {
@@ -1016,23 +1046,8 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
     Ok(Settings {
         motion: motion(&v, amount)?,
         slide: slide(&v)?,
-        rotation: operator(
-            &v,
-            [RotateAmount, RotateRate, RotateSeed],
-            Rotation {
-                degrees: f(Degrees)?,
-                center: [percent(RotationCenterX)?, percent(RotationCenterY)?],
-            },
-        )?,
-        scale: operator(
-            &v,
-            [ZoomAmount, ZoomRate, ZoomSeed],
-            Scale {
-                grow: percent(ZoomSize)?,
-                shrink: percent(ZoomShrink)?,
-                center: [percent(ZoomCenterX)?, percent(ZoomCenterY)?],
-            },
-        )?,
+        rotation: rotation(&v)?,
+        scale: scale(&v)?,
         rgb: operator(&v, [RgbAmount, RgbRate, RgbSeed], rgb)?,
         blur: operator(
             &v,
@@ -1064,6 +1079,89 @@ pub(crate) fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
         seam_blur: f(SeamBlur)?,
         seam_width: f(SeamWidth)?,
     })
+}
+
+pub(crate) struct SampledFrame {
+    pub settings: Settings,
+    pub seconds: f64,
+    pub follow: Option<[SlideSample; 2]>,
+    pub shutter: Vec<TransformSample>,
+}
+
+impl SampledFrame {
+    pub fn prepare(&self, bounds: Rect, source_size: [f32; 2], preview: [f32; 2]) -> RenderPlan {
+        self.settings.prepare_frame(
+            self.seconds,
+            bounds,
+            source_size,
+            preview,
+            self.follow,
+            &self.shutter,
+        )
+    }
+}
+
+pub(crate) fn shutter_samples<E>(
+    settings: &Settings,
+    frame_step: f64,
+    current: impl Fn(Id) -> Result<f64, E>,
+    sample: impl FnMut(f64) -> Result<TransformSample, E>,
+) -> Result<Vec<TransformSample>, E> {
+    if settings.motion.amount == 0.0 || frame_step == 0.0 {
+        return Ok(Vec::new());
+    }
+    let angle = current(ShutterAngle)?;
+    if angle == 0.0 {
+        return Ok(Vec::new());
+    }
+    let shutter = Shutter {
+        angle,
+        phase: current(ShutterPhase)?,
+        samples: current(ShutterSamples)? as u32,
+    };
+    shutter.offsets(frame_step).map(sample).collect()
+}
+
+pub(crate) fn read_transform_sample<E>(
+    seconds: f64,
+    v: impl Fn(Id) -> Result<f64, E>,
+) -> Result<TransformSample, E> {
+    Ok(TransformSample {
+        seconds,
+        motion: motion(&v, v(Amount)? as f32 / 100.0)?,
+        slide: slide(&v)?,
+        rotation: rotation(&v)?,
+        scale: scale(&v)?,
+    })
+}
+
+fn rotation<E>(v: &impl Fn(Id) -> Result<f64, E>) -> Result<Operator<Rotation>, E> {
+    operator(
+        v,
+        [RotateAmount, RotateRate, RotateSeed],
+        Rotation {
+            degrees: v(Degrees)? as f32,
+            center: [
+                v(RotationCenterX)? as f32 / 100.0,
+                v(RotationCenterY)? as f32 / 100.0,
+            ],
+        },
+    )
+}
+
+fn scale<E>(v: &impl Fn(Id) -> Result<f64, E>) -> Result<Operator<Scale>, E> {
+    operator(
+        v,
+        [ZoomAmount, ZoomRate, ZoomSeed],
+        Scale {
+            grow: v(ZoomSize)? as f32 / 100.0,
+            shrink: v(ZoomShrink)? as f32 / 100.0,
+            center: [
+                v(ZoomCenterX)? as f32 / 100.0,
+                v(ZoomCenterY)? as f32 / 100.0,
+            ],
+        },
+    )
 }
 
 pub(crate) fn read_slide_sample<E>(
@@ -1642,6 +1740,30 @@ mod tests {
             assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
             let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
             assert_eq!(flags, ae::ChangeFlag::CHANGED_VALUE.bits());
+        });
+    }
+
+    #[test]
+    fn shutter_reset_and_presets_restore_an_unblurred_exposure() {
+        with_params(|params| {
+            set_float(params, Amount, 42.0);
+            set_float(params, SlideX, 20.0);
+            set_float(params, ShutterAngle, 360.0);
+            set_float(params, ShutterPhase, 40.0);
+            set_slider(params, ShutterSamples, 16);
+
+            parameter_changed(params, MotionBlurReset.parameter_index()).unwrap();
+            let shutter = [ShutterAngle, ShutterPhase, ShutterSamples];
+            assert_eq!(
+                shutter.map(|id| ae_value(params, id).unwrap()),
+                [0.0, -90.0, 8.0]
+            );
+            assert_eq!(ae_value(params, SlideX).unwrap(), 20.0);
+            assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
+
+            set_float(params, ShutterAngle, 180.0);
+            select_preset(params, 5);
+            assert_eq!(ae_value(params, ShutterAngle).unwrap(), 0.0);
         });
     }
 
