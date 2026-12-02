@@ -2,6 +2,8 @@ use after_effects as ae;
 
 #[cfg(all(windows, feature = "cuda"))]
 mod ae_cuda;
+#[cfg(all(windows, feature = "benchmark"))]
+mod benchmark;
 mod controls;
 mod cpu;
 #[cfg(all(windows, feature = "cuda"))]
@@ -57,6 +59,11 @@ impl AdobePluginGlobal for Plugin {
     ) -> Result<(), ae::Error> {
         match command {
             ae::Command::GlobalSetup if input.is_premiere() => {
+                #[cfg(all(windows, feature = "benchmark"))]
+                benchmark::event(
+                    "premiere_setup",
+                    format_args!("cuda_build={}", cfg!(feature = "cuda")),
+                );
                 let suite = ae::pf::suites::PixelFormat::new()?;
                 suite.clear_supported_pixel_formats(input.effect_ref())?;
                 suite.add_supported_pixel_format(

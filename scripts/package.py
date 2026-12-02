@@ -122,16 +122,20 @@ def archive_package(package: Path, root: Path, windows: bool) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--release", action="store_true", help="ライセンス告知入りの配布 ZIP も作ります。")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--release", action="store_true", help="ライセンス告知入りの配布 ZIP も作ります。")
+    output.add_argument("--benchmark", action="store_true", help="Premiere の計測用 Windows プラグインをビルドします。")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     if sys.platform not in ("win32", "darwin"):
         raise RuntimeError("梱包は Windows と macOS に対応しています。")
     windows = sys.platform == "win32"
+    if args.benchmark and not windows:
+        parser.error("--benchmark は Windows 専用です。")
     command = ["cargo", "build", "--locked", "--release", "-p", "kinejolt-adobe",
                "--message-format=json-render-diagnostics"]
     if windows:
-        command.extend(["--features", "cuda"])
+        command.extend(["--features", "cuda,benchmark" if args.benchmark else "cuda"])
     lines = subprocess.check_output(command, cwd=root, encoding="utf-8").splitlines()
     events = [json.loads(line) for line in lines if line.startswith("{")]
     artifact = next(event for event in events if event["reason"] == "compiler-artifact"
@@ -141,7 +145,9 @@ def main() -> None:
     library = next(Path(path) for path in artifact["filenames"] if Path(path).suffix == suffix)
 
     destination = root / "dist"
-    destination.mkdir(exist_ok=True)
+    if args.benchmark:
+        destination = destination / "benchmark"
+    destination.mkdir(parents=True, exist_ok=True)
     if windows:
         verify_windows(library)
         package = destination / "Kinejolt.aex"

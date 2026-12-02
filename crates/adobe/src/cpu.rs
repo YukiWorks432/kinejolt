@@ -15,7 +15,20 @@ pub(crate) fn classic(
     } else {
         [input.width() as f32, input.height() as f32]
     };
+    #[cfg(all(windows, feature = "benchmark"))]
+    let started = input.is_premiere().then(std::time::Instant::now);
     let plan = sampled_frame(input, settings, params)?.prepare(bounds, source_size, preview);
+    #[cfg(all(windows, feature = "benchmark"))]
+    if let Some(started) = started {
+        crate::benchmark::event(
+            "cpu_prepare",
+            format_args!(
+                "clip_s={:.6}\tplan_us={}",
+                seconds(input),
+                started.elapsed().as_micros()
+            ),
+        );
+    }
     render(input, source, output, &plan)
 }
 
@@ -367,6 +380,35 @@ impl Layout {
 }
 
 fn render(
+    input: ae::InData,
+    source: &ae::Layer,
+    output: &mut ae::Layer,
+    plan: &RenderPlan,
+) -> Result<(), ae::Error> {
+    #[cfg(all(windows, feature = "benchmark"))]
+    if input.is_premiere() {
+        let started = std::time::Instant::now();
+        let result = render_pixels(input, source, output, plan);
+        let pixels_us = started.elapsed().as_micros();
+        crate::benchmark::event(
+            "cpu_render",
+            format_args!(
+                "clip_s={:.6}\twidth={}\theight={}\tactive_transforms={}\tidentity={}\tpixels_us={}\tresult={:?}",
+                seconds(input),
+                output.width(),
+                output.height(),
+                plan.transforms().len(),
+                plan.identity(),
+                pixels_us,
+                result
+            ),
+        );
+        return result;
+    }
+    render_pixels(input, source, output, plan)
+}
+
+fn render_pixels(
     input: ae::InData,
     source: &ae::Layer,
     output: &mut ae::Layer,

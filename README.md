@@ -124,6 +124,16 @@ MACOSX_DEPLOYMENT_TARGET=15.0 python3 scripts/package.py
 
 梱包すると `dist` にプラグインができます。配布用 ZIP も作る場合は、`cargo-about` 0.9.3 を `PATH` に追加し、梱包コマンドに `--release` を付けます。ZIP にはプラグインのライセンスと、依存クレート・Rust 標準ライブラリのライセンス告知が入ります。 [cargo-about のダウンロード](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3)
 
+### Premiere の描画経路を計測する
+
+Windows のビルド環境で `python scripts/package.py --benchmark` を実行すると、CUDA を有効にした Release ビルドを `dist/benchmark/Kinejolt.aex` に作ります。
+
+計測版を配置して Premiere を起動すると、`%TEMP%\Kinejolt-premiere-benchmark-<PID>-<作成時刻>.tsv` に記録が出ます。同じ区間をシャッター角 0 度と元の値で再生し、次の行を比較します。
+
+- `gpu_entry`、`gpu_device`、`gpu_create` は GPU 機能の登録結果、Premiere が選んだデバイス、CUDA の初期化結果を示します。`status=0` は成功です。`gpu_driver_error` に失敗した CUDA API とエラー番号が出ます。
+- `cpu_render` は CPU の画素処理、`cuda_render` は Premiere の CUDA コールバックです。`active_transforms` はモーションブラーに使った変形の数です。`cuda_render` は `stage=gpu_dispatch` と `status=0` がそろった行で GPU 描画の成功を確認できます。
+- `cpu_prepare` の `plan_us` は CPU 経路で描画計画を作る時間です。CUDA 経路の `shutter_us` は露光時刻の設定を読む時間、`pixels_us` は GPU コマンドの発行から同期までの時間です。時間の単位はマイクロ秒です。
+
 ### 新しいバージョンの配布
 
 配布する `main` のコミットに `v0.1.0` のような `vX.Y.Z` 形式のタグを付けて GitHub にプッシュすると、CI がタグのコミットをビルドし、両 OS の ZIP を下書き Release に添付します。CI の成功と Assets の2件を確認し、GitHub Releases で下書きを公開します。

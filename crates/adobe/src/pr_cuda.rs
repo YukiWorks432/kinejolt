@@ -1,3 +1,5 @@
+#[cfg(feature = "benchmark")]
+use crate::benchmark;
 use crate::{controls, cuda};
 use kinejolt_core::Rect;
 use premiere::{self as pr, sys};
@@ -13,7 +15,7 @@ extern "C" fn xGPUFilterEntry(
     filter: *mut sys::PrGPUFilter,
     info: *mut sys::PrGPUFilterInfo,
 ) -> sys::prSuiteError {
-    boundary(|| {
+    let status = boundary(|| {
         if startup == 0 {
             return Ok(());
         }
@@ -38,7 +40,13 @@ extern "C" fn xGPUFilterEntry(
             (*info).outMatchName = std::mem::zeroed();
         }
         Ok(())
-    })
+    });
+    #[cfg(feature = "benchmark")]
+    benchmark::event(
+        "gpu_entry",
+        format_args!("startup={startup}\tversion={version}\tstatus={status}"),
+    );
+    status
 }
 
 fn boundary(operation: impl FnOnce() -> Result<(), pr::Error>) -> sys::prSuiteError {
@@ -61,23 +69,51 @@ fn pica(suites: sys::piSuitesPtr) -> Result<pr::PicaBasicSuite, pr::Error> {
 }
 
 unsafe extern "C" fn create(pointer: *mut sys::PrGPUFilterInstance) -> sys::prSuiteError {
-    boundary(|| {
+    #[cfg(feature = "benchmark")]
+    let mut stage = "instance";
+    let status = boundary(|| {
         let instance = unsafe { pointer.as_mut() }.ok_or(pr::Error::InvalidParms)?;
+        #[cfg(feature = "benchmark")]
+        {
+            stage = "device_info";
+        }
         let _pica = pica(instance.piSuites)?;
         let gpu = pr::suites::GPUDevice::new()?;
-        let device = gpu.device_info(instance.inDeviceIndex)?;
-        if device.outDeviceFramework != sys::PrGPUDeviceFramework_PrGPUDeviceFramework_CUDA
-            || device.outMeetsMinimumRequirementsForAcceleration == 0
+        let device_index = instance.inDeviceIndex;
+        let device = gpu.device_info(device_index)?;
+        let framework = device.outDeviceFramework;
+        let eligible = device.outMeetsMinimumRequirementsForAcceleration;
+        #[cfg(feature = "benchmark")]
         {
+            stage = "device_check";
+            benchmark::event(
+                "gpu_device",
+                format_args!(
+                    "index={}\tframework={}\tcuda_framework={}\teligible={}",
+                    device_index,
+                    framework,
+                    sys::PrGPUDeviceFramework_PrGPUDeviceFramework_CUDA,
+                    eligible
+                ),
+            );
+        }
+        if framework != sys::PrGPUDeviceFramework_PrGPUDeviceFramework_CUDA || eligible == 0 {
             return Err(pr::Error::NotImplemented);
         }
         // CreateInstance で断ると対象ノードをソフトウェア経路で描画する。
+        #[cfg(feature = "benchmark")]
+        {
+            stage = "load_cuda";
+        }
         let kernel = cuda::Kernel::load(device.outContextHandle, device.outCommandQueueHandle)
             .map_err(pr_error)?;
         instance.ioPrivatePluginData = Box::into_raw(Box::new(kernel)).cast();
         instance.outIsRealtime = 0;
         Ok(())
-    })
+    });
+    #[cfg(feature = "benchmark")]
+    benchmark::event("gpu_create", format_args!("stage={stage}\tstatus={status}"));
+    status
 }
 
 unsafe extern "C" fn dispose(pointer: *mut sys::PrGPUFilterInstance) -> sys::prSuiteError {
@@ -109,7 +145,9 @@ unsafe extern "C" fn render(
     count: sys::csSDK_size_t,
     out: *mut sys::PPixHand,
 ) -> sys::prSuiteError {
-    boundary(|| {
+    #[cfg(feature = "benchmark")]
+    let mut trace = benchmark::CudaFrame::new();
+    let status = boundary(|| {
         let instance = unsafe { pointer.as_ref() }.ok_or(pr::Error::InvalidParms)?;
         if count == 0 || parameters.is_null() || frames.is_null() || out.is_null() {
             return Err(pr::Error::InvalidParms);
@@ -123,6 +161,10 @@ unsafe extern "C" fn render(
         let video = pr::suites::VideoSegment::new()?;
         let render = pr::RenderParams::from_raw(parameters);
         let time = render.clip_time();
+        #[cfg(feature = "benchmark")]
+        {
+            trace.stage = "read_params";
+        }
         let tick_rate = pr::suites::Time::new()?.ticks_per_second()?;
         if tick_rate <= 0 {
             return Err(pr::Error::InvalidParms);
@@ -149,6 +191,13 @@ unsafe extern "C" fn render(
             })
         });
         let seconds = time as f64 / tick_rate as f64;
+        #[cfg(feature = "benchmark")]
+        {
+            trace.clip_s = seconds;
+            trace.stage = "read_shutter";
+        }
+        #[cfg(feature = "benchmark")]
+        let shutter_started = std::time::Instant::now();
         let shutter = controls::shutter_samples(
             &settings,
             render.render_ticks_per_frame() as f64,
@@ -162,6 +211,12 @@ unsafe extern "C" fn render(
                 })
             },
         )?;
+        #[cfg(feature = "benchmark")]
+        {
+            trace.shutter_us = shutter_started.elapsed().as_micros();
+            trace.sampled_transforms = shutter.len();
+            trace.stage = "pixel_format";
+        }
         let sampled = controls::SampledFrame {
             settings,
             seconds,
@@ -169,6 +224,10 @@ unsafe extern "C" fn render(
             shutter,
         };
         let format = ppix.pixel_format(frame)?;
+        #[cfg(feature = "benchmark")]
+        {
+            trace.format = Some(format as u32);
+        }
         let cuda_format = match format {
             pr::PixelFormat::GpuBgra4444_32f => cuda::Format::PrBgraF32,
             pr::PixelFormat::GpuBgra4444_16f => cuda::Format::PrBgraF16,
@@ -185,6 +244,14 @@ unsafe extern "C" fn render(
         let scale = [x, y].map(preview_multiplier);
         // 入力 PPix の全寸法をプレビュー倍率で戻し、px と同じ座標系に揃える。
         let plan = sampled.prepare(rect, rect.unscaled_size(scale), scale);
+        #[cfg(feature = "benchmark")]
+        {
+            trace.width = rect.width();
+            trace.height = rect.height();
+            trace.active_transforms = plan.transforms().len();
+            trace.identity = plan.identity();
+            trace.stage = "gpu_buffers";
+        }
         let make_image = |frame| {
             cuda::Image::new(
                 gpu.gpu_ppix_data(frame)?,
@@ -205,18 +272,34 @@ unsafe extern "C" fn render(
             par_den as i32,
             render.render_field_type(),
         )?;
-        let result = make_image(output)
-            .and_then(|image| kernel.render(input, image, &plan).map_err(pr_error));
+        let result = make_image(output).and_then(|image| {
+            #[cfg(feature = "benchmark")]
+            let started = {
+                trace.stage = "gpu_dispatch";
+                std::time::Instant::now()
+            };
+            let result = kernel.render(input, image, &plan).map_err(pr_error);
+            #[cfg(feature = "benchmark")]
+            {
+                trace.pixels_us = started.elapsed().as_micros();
+            }
+            result
+        });
         if result.is_err() {
             let _ = ppix.dispose(output);
         } else {
             unsafe { *out = output };
         }
         result
-    })
+    });
+    #[cfg(feature = "benchmark")]
+    trace.finish(status);
+    status
 }
 
 fn pr_error(error: cuda::Failure) -> pr::Error {
+    #[cfg(feature = "benchmark")]
+    benchmark::event("gpu_driver_error", format_args!("error={error:?}"));
     error.report();
     pr::Error::Fail
 }
