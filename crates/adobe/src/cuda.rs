@@ -2,7 +2,7 @@ use crate::ae;
 use kinejolt_core::{FramePlan, Rect, RenderPlan, Shutter, Transform};
 use std::ffi::{CStr, c_void};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError};
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 type Handle = *mut c_void;
@@ -50,7 +50,10 @@ impl Library {
         let handle =
             unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if handle.is_null() {
-            Err(Failure("LoadLibraryExW(nvcuda.dll)", 0))
+            Err(Failure(
+                "LoadLibraryExW(nvcuda.dll)",
+                unsafe { GetLastError() } as Status,
+            ))
         } else {
             Ok(Self(handle as usize))
         }

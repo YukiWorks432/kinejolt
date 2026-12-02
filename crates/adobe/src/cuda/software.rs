@@ -1,8 +1,9 @@
-use super::{Driver, Failure, Format, Handle, Image, Kernel, Push, Status, check};
+use super::{Allocate, Driver, Failure, Format, Free, Handle, Image, Kernel, Push, Status, check};
 use kinejolt_core::{Rect, RenderPlan};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
+use windows_sys::Win32::Foundation::ERROR_MOD_NOT_FOUND;
 
 type Init = unsafe extern "system" fn(u32) -> Status;
 type GetDevice = unsafe extern "system" fn(*mut i32, i32) -> Status;
@@ -13,6 +14,7 @@ type AllocateHost = unsafe extern "system" fn(*mut Handle, usize, u32) -> Status
 type Upload = unsafe extern "system" fn(u64, *const c_void, usize, Handle) -> Status;
 type Download = unsafe extern "system" fn(Handle, u64, usize, Handle) -> Status;
 const STREAM_NON_BLOCKING: u32 = 1;
+const CUDA_ERROR_NO_DEVICE: Status = 100;
 
 struct Api {
     release: Release,
@@ -25,17 +27,60 @@ struct Api {
 
 // Adobe の global_data に保持し、CPU 描画を処理するときだけ初期化する。
 #[derive(Default)]
-pub(crate) struct Renderer(OnceLock<Result<Mutex<Software>, Failure>>);
+pub(crate) struct Renderer(Mutex<RendererState>);
 
 impl Renderer {
-    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Software>, Failure> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, RendererState>, Failure> {
         self.0
-            .get_or_init(|| Software::new().map(Mutex::new))
-            .as_ref()
-            .map_err(|error| *error)?
             .lock()
             .map_err(|_| Failure("CUDA software renderer lock", 0))
     }
+}
+
+#[derive(Default)]
+pub(crate) struct RendererState(Option<Result<Software, Failure>>);
+
+impl RendererState {
+    pub(crate) fn render(
+        &mut self,
+        source_layout: HostLayout,
+        source: &[u8],
+        target_layout: HostLayout,
+        target: &mut [u8],
+        plan: &RenderPlan,
+        timings: &mut Timings,
+    ) -> Result<(), Failure> {
+        initialize_or_reuse(&mut self.0, Software::new)?.render(
+            source_layout,
+            source,
+            target_layout,
+            target,
+            plan,
+            timings,
+        )
+    }
+}
+
+fn initialize_or_reuse<T>(
+    state: &mut Option<Result<T, Failure>>,
+    initialize: impl FnOnce() -> Result<T, Failure>,
+) -> Result<&mut T, Failure> {
+    if state.is_none() {
+        let initialized = initialize();
+        if let Err(error) = &initialized {
+            // GPU や必要なドライバーがない環境は起動中に繰り返し調べない。
+            // メモリ不足などの失敗は次のフレームで再試行する。
+            let unavailable = error.1 == CUDA_ERROR_NO_DEVICE
+                || (error.0 == "LoadLibraryExW(nvcuda.dll)"
+                    && error.1 == ERROR_MOD_NOT_FOUND as Status)
+                || (error.1 == 0 && error.0.starts_with("cu"));
+            if !unavailable {
+                return Err(*error);
+            }
+        }
+        *state = Some(initialized);
+    }
+    state.as_mut().unwrap().as_mut().map_err(|error| *error)
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +136,7 @@ pub(crate) struct Timings {
     pub download_us: u128,
 }
 
-pub(crate) struct Software {
+struct Software {
     // PTX をアンロードしてからコンテキストの参照を解放する。
     kernel: Kernel,
     device: Device,
@@ -104,7 +149,7 @@ impl Software {
         Ok(Self { kernel, device })
     }
 
-    pub(crate) fn render(
+    fn render(
         &mut self,
         source_layout: HostLayout,
         source: &[u8],
@@ -119,27 +164,27 @@ impl Software {
         let device = &self.device;
         let stream = device.stream as Handle;
         let _current = device.driver.enter(device.context as Handle)?;
-        let input = source_layout.image(device.input)?;
-        let output = target_layout.image(device.output)?;
+        let input = source_layout.image(device.buffers.input)?;
+        let output = target_layout.image(device.buffers.output)?;
 
         #[cfg(feature = "benchmark")]
         let started = std::time::Instant::now();
         {
-            let staging =
-                unsafe { std::slice::from_raw_parts_mut(device.staging as *mut u8, source_size) };
+            let staging = unsafe {
+                std::slice::from_raw_parts_mut(device.buffers.staging as *mut u8, source_size)
+            };
             copy_rows(
                 source,
                 source_layout.stride,
                 staging,
                 source_layout.packed_stride(),
                 source_layout.packed_stride(),
-                source_layout.rect.height() as usize,
             );
         }
         let uploaded = check("cuMemcpyHtoDAsync_v2", unsafe {
             (device.api.upload)(
-                device.input,
-                device.staging as *const c_void,
+                device.buffers.input,
+                device.buffers.staging as *const c_void,
                 source_size,
                 stream,
             )
@@ -165,22 +210,27 @@ impl Software {
         #[cfg(feature = "benchmark")]
         let started = std::time::Instant::now();
         let downloaded = check("cuMemcpyDtoHAsync_v2", unsafe {
-            (device.api.download)(device.staging as Handle, device.output, target_size, stream)
+            (device.api.download)(
+                device.buffers.staging as Handle,
+                device.buffers.output,
+                target_size,
+                stream,
+            )
         });
         let synchronized = check("cuStreamSynchronize", unsafe {
             (device.driver.sync)(stream)
         });
         let completed = downloaded.and(synchronized);
         if completed.is_ok() {
-            let staging =
-                unsafe { std::slice::from_raw_parts(device.staging as *const u8, target_size) };
+            let staging = unsafe {
+                std::slice::from_raw_parts(device.buffers.staging as *const u8, target_size)
+            };
             copy_rows(
                 staging,
                 target_layout.packed_stride(),
                 target,
                 target_layout.stride,
                 target_layout.packed_stride(),
-                target_layout.rect.height() as usize,
             );
         }
         #[cfg(feature = "benchmark")]
@@ -197,10 +247,7 @@ struct Device {
     ordinal: i32,
     context: usize,
     stream: usize,
-    input: u64,
-    output: u64,
-    staging: usize,
-    capacity: usize,
+    buffers: Buffers,
 }
 
 impl Device {
@@ -232,10 +279,7 @@ impl Device {
             ordinal,
             context: context as usize,
             stream: 0,
-            input: 0,
-            output: 0,
-            staging: 0,
-            capacity: 0,
+            buffers: Buffers::default(),
         };
 
         let mut stream = null_mut();
@@ -250,50 +294,74 @@ impl Device {
     }
 
     fn reserve(&mut self, size: usize) -> Result<(), Failure> {
-        if self.capacity >= size {
+        if self.buffers.capacity >= size {
             return Ok(());
         }
         let _current = self.driver.enter(self.context as Handle)?;
-        Self::free_buffers(
-            &self.driver,
-            &self.api,
-            &mut self.input,
-            &mut self.output,
-            &mut self.staging,
-        );
-        self.capacity = 0;
-        check("cuMemAlloc_v2", unsafe {
-            (self.driver.allocate)(&mut self.input, size)
-        })?;
-        check("cuMemAlloc_v2", unsafe {
-            (self.driver.allocate)(&mut self.output, size)
-        })?;
-        let mut staging = null_mut();
-        check("cuMemHostAlloc", unsafe {
-            (self.api.allocate_host)(&mut staging, size, 0)
-        })?;
-        // Rust のスライスを作る前に、確保済みのホストメモリを初期化する。
-        unsafe { staging.cast::<u8>().write_bytes(0, size) };
-        self.staging = staging as usize;
-        self.capacity = size;
+        self.buffers.release(self.driver.free, self.api.free_host);
+        self.buffers = Buffers::allocate(
+            size,
+            self.driver.allocate,
+            self.driver.free,
+            self.api.allocate_host,
+        )?;
         Ok(())
     }
+}
 
-    fn free_buffers(
-        driver: &Driver,
-        api: &Api,
-        input: &mut u64,
-        output: &mut u64,
-        staging: &mut usize,
-    ) {
-        for address in [input, output] {
+#[derive(Default)]
+struct Buffers {
+    input: u64,
+    output: u64,
+    staging: usize,
+    capacity: usize,
+}
+
+impl Buffers {
+    fn allocate(
+        size: usize,
+        allocate: Allocate,
+        free: Free,
+        allocate_host: AllocateHost,
+    ) -> Result<Self, Failure> {
+        let mut buffers = Self::default();
+        let result = (|| {
+            check("cuMemAlloc_v2", unsafe {
+                allocate(&mut buffers.input, size)
+            })?;
+            check("cuMemAlloc_v2", unsafe {
+                allocate(&mut buffers.output, size)
+            })?;
+            let mut staging = null_mut();
+            check("cuMemHostAlloc", unsafe {
+                allocate_host(&mut staging, size, 0)
+            })?;
+            // Rust のスライスを作る前に、確保済みのホストメモリを初期化する。
+            unsafe { staging.cast::<u8>().write_bytes(0, size) };
+            buffers.staging = staging as usize;
+            buffers.capacity = size;
+            Ok(())
+        })();
+        if result.is_err() {
+            buffers.release_device(free);
+        }
+        result.map(|()| buffers)
+    }
+
+    fn release_device(&mut self, free: Free) {
+        for address in [&mut self.input, &mut self.output] {
             if *address != 0 {
-                unsafe { (driver.free)(std::mem::take(address)) };
+                unsafe { free(std::mem::take(address)) };
             }
         }
-        if *staging != 0 {
-            unsafe { (api.free_host)(std::mem::take(staging) as Handle) };
+    }
+
+    fn release(&mut self, free: Free, free_host: Push) {
+        self.release_device(free);
+        if self.staging != 0 {
+            unsafe { free_host(std::mem::take(&mut self.staging) as Handle) };
         }
+        self.capacity = 0;
     }
 }
 
@@ -303,13 +371,7 @@ impl Drop for Device {
             && let Ok(_current) = self.driver.enter(self.context as Handle)
         {
             unsafe { (self.driver.sync)(self.stream as Handle) };
-            Self::free_buffers(
-                &self.driver,
-                &self.api,
-                &mut self.input,
-                &mut self.output,
-                &mut self.staging,
-            );
+            self.buffers.release(self.driver.free, self.api.free_host);
             unsafe { (self.api.destroy_stream)(self.stream as Handle) };
         }
         // プライマリーコンテキストを共有するライブラリーの状態はリセットしない。
@@ -323,12 +385,10 @@ fn copy_rows(
     target: &mut [u8],
     target_stride: usize,
     row_size: usize,
-    height: usize,
 ) {
     for (source_row, target_row) in source
         .chunks_exact(source_stride)
         .zip(target.chunks_exact_mut(target_stride))
-        .take(height)
     {
         target_row[..row_size].copy_from_slice(&source_row[..row_size]);
     }
@@ -337,6 +397,74 @@ fn copy_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_after_a_temporary_initialization_failure() {
+        let mut state = None;
+        let unavailable = initialize_or_reuse(&mut state, || Err(Failure("cuStreamCreate", 2)));
+        assert!(matches!(unavailable, Err(Failure("cuStreamCreate", 2))));
+        let initialized = initialize_or_reuse(&mut state, || Ok(17)).unwrap();
+        assert_eq!(*initialized, 17);
+        assert_eq!(
+            *initialize_or_reuse(&mut state, || panic!("already initialized")).unwrap(),
+            17
+        );
+    }
+
+    #[test]
+    fn caches_a_missing_cuda_device() {
+        let mut state: Option<Result<(), Failure>> = None;
+        let unavailable = initialize_or_reuse(&mut state, || {
+            Err(Failure("cuDeviceGet", CUDA_ERROR_NO_DEVICE))
+        });
+        assert!(matches!(
+            unavailable,
+            Err(Failure("cuDeviceGet", CUDA_ERROR_NO_DEVICE))
+        ));
+        let unavailable = initialize_or_reuse(&mut state, || panic!("no CUDA device"));
+        assert!(matches!(
+            unavailable,
+            Err(Failure("cuDeviceGet", CUDA_ERROR_NO_DEVICE))
+        ));
+    }
+
+    #[test]
+    fn releases_all_partial_allocations_before_returning_to_cpu() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FAIL_AT: AtomicUsize = AtomicUsize::new(0);
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn allocate(address: *mut u64, _: usize) -> Status {
+            let call = CALLS.fetch_add(1, Relaxed) + 1;
+            if call == FAIL_AT.load(Relaxed) {
+                return 2;
+            }
+            unsafe { *address = call as u64 };
+            0
+        }
+        unsafe extern "system" fn free(address: u64) -> Status {
+            FREED.fetch_or(1 << address, Relaxed);
+            0
+        }
+        unsafe extern "system" fn allocate_host(_: *mut Handle, _: usize, _: u32) -> Status {
+            2
+        }
+
+        FAIL_AT.store(2, Relaxed);
+        assert!(matches!(
+            Buffers::allocate(4, allocate, free, allocate_host),
+            Err(Failure("cuMemAlloc_v2", 2))
+        ));
+        assert_eq!(FREED.swap(0, Relaxed), 0b010);
+
+        FAIL_AT.store(0, Relaxed);
+        CALLS.store(0, Relaxed);
+        assert!(matches!(
+            Buffers::allocate(4, allocate, free, allocate_host),
+            Err(Failure("cuMemHostAlloc", 2))
+        ));
+        assert_eq!(FREED.load(Relaxed), 0b110);
+    }
 
     #[test]
     fn bottom_up_bgra_upload_retains_rows_and_download_leaves_padding() {
@@ -356,7 +484,7 @@ mod tests {
         ];
         let mut staging = [0; 8];
         assert_eq!(layout.packed_len(&host).unwrap(), 8);
-        copy_rows(&host, layout.stride, &mut staging, 4, 4, 2);
+        copy_rows(&host, layout.stride, &mut staging, 4, 4);
         assert_eq!(staging, [10, 11, 12, 13, 20, 21, 22, 23]);
 
         let image = layout.image(0x1000).unwrap();
@@ -365,14 +493,7 @@ mod tests {
         assert_eq!(image.stride, -4);
 
         let mut client = [99; 16];
-        copy_rows(
-            &[5, 6, 7, 8, 1, 2, 3, 4],
-            4,
-            &mut client,
-            layout.stride,
-            4,
-            2,
-        );
+        copy_rows(&[5, 6, 7, 8, 1, 2, 3, 4], 4, &mut client, layout.stride, 4);
         assert_eq!(
             client,
             [5, 6, 7, 8, 99, 99, 99, 99, 1, 2, 3, 4, 99, 99, 99, 99]

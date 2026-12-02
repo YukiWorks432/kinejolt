@@ -459,7 +459,7 @@ fn render_software_cuda(
             target_layout,
             output.buffer(),
             plan,
-        );
+        )?;
     }
     Ok(attempted.is_ok())
 }
@@ -472,7 +472,7 @@ fn compare_software_cuda_frame(
     target_layout: Layout,
     actual: &[u8],
     plan: &RenderPlan,
-) {
+) -> Result<(), ae::Error> {
     let mut reference = Vec::new();
     let started = std::time::Instant::now();
     let rendered = reference
@@ -498,7 +498,7 @@ fn compare_software_cuda_frame(
                 seconds(input)
             ),
         );
-        return;
+        return Err(error);
     }
 
     let format = target_layout.format;
@@ -551,6 +551,7 @@ fn compare_software_cuda_frame(
             plan.transforms().len(),
         ),
     );
+    Ok(())
 }
 
 fn render(
@@ -673,4 +674,40 @@ fn render_pixels_into(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows, feature = "cuda", feature = "benchmark"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_reference_comparison_propagates_host_cancellation() {
+        unsafe extern "C" fn abort(_: ae::sys::PF_ProgPtr) -> ae::sys::PF_Err {
+            ae::sys::PF_Interrupt_CANCEL as _
+        }
+
+        // SDK の入力構造体では 0 が未設定、コールバックの None を表す。
+        let mut raw: ae::sys::PF_InData = unsafe { std::mem::zeroed() };
+        raw.inter.abort = Some(abort);
+        let input = ae::InData::from_raw(&raw);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        let layout = Layout {
+            rect,
+            stride: 4,
+            upside_down: false,
+            format: Format::Bgra8,
+        };
+        let plan = Settings::default().prepare_frame(0.0, rect, [1.0; 2], [1.0; 2], None, &[]);
+        let source = [4, 3, 2, 255];
+        let output = [8, 6, 4, 255];
+        assert!(matches!(
+            compare_software_cuda_frame(input, layout, &source, layout, &output, &plan),
+            Err(ae::Error::InterruptCancel)
+        ));
+    }
 }
