@@ -14,6 +14,12 @@ pub enum Mode {
     Static,
 }
 
+/// 1分あたりの拍数を、指定した拍間隔あたりの周波数（Hz）に換算する。
+/// 拍間隔の分子と分母には正の整数を渡す。
+pub fn frequency_from_bpm(bpm: f64, beat_numerator: u8, beat_denominator: u8) -> f64 {
+    bpm * f64::from(beat_denominator) / (60.0 * f64::from(beat_numerator))
+}
+
 /// 拍グリッドの基準時刻と、共通イベントの開始を拍に揃えるか。
 #[derive(Clone, Copy, Debug)]
 pub struct BeatTiming {

@@ -3,6 +3,7 @@ use kinejolt_core::{
     BeatTiming, Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection,
     FOLLOW_SAMPLE_SECONDS, Mode, Motion, Operator, Rect, RenderPlan, Rotation, Scale, Settings,
     Shutter, Slide as Translation, SlideDistance, SlideSample, SpatialRgb, TransformSample,
+    frequency_from_bpm,
 };
 
 #[repr(i32)]
@@ -938,9 +939,7 @@ pub(crate) fn register(
                 spec.id,
                 Frequency
                     | Tempo
-                    | BeatInterval
                     | BeatOrigin
-                    | SharedEventStart
                     | Duration
                     | Probability
                     | Attack
@@ -1290,7 +1289,7 @@ fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E
         let index = v(BeatInterval)? as usize - 1;
         let (numerator, denominator) = BEAT_INTERVALS[index];
         (
-            v(Tempo)? * f64::from(denominator) / (60.0 * f64::from(numerator)),
+            frequency_from_bpm(v(Tempo)?, numerator, denominator),
             Some(BeatTiming {
                 origin_seconds: v(BeatOrigin)?,
                 on_beat: v(SharedEventStart)? == 1.0,

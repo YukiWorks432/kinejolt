@@ -836,3 +836,14 @@ fn on_beat_keeps_random_amplitudes_and_only_aligns_shared_events() {
         );
     }
 }
+
+#[test]
+fn tempo_and_beat_interval_define_the_cycle_frequency() {
+    use kinejolt_core::frequency_from_bpm;
+
+    assert_eq!(frequency_from_bpm(120.0, 1, 1), 2.0);
+    assert_eq!(frequency_from_bpm(120.0, 2, 1), 1.0);
+    assert_eq!(frequency_from_bpm(120.0, 1, 4), 8.0);
+    assert_eq!(frequency_from_bpm(127.5, 1, 3), 6.375);
+    assert_eq!(frequency_from_bpm(120.0, 2, 3), 3.0);
+}
