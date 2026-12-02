@@ -15,6 +15,8 @@ type Upload = unsafe extern "system" fn(u64, *const c_void, usize, Handle) -> St
 type Download = unsafe extern "system" fn(Handle, u64, usize, Handle) -> Status;
 const STREAM_NON_BLOCKING: u32 = 1;
 const CUDA_ERROR_NO_DEVICE: Status = 100;
+const CUDA_ERROR_NO_BINARY_FOR_GPU: Status = 209;
+const CUDA_ERROR_UNSUPPORTED_PTX_VERSION: Status = 222;
 
 struct Api {
     release: Release,
@@ -68,9 +70,16 @@ fn initialize_or_reuse<T>(
     if state.is_none() {
         let initialized = initialize();
         if let Err(error) = &initialized {
-            // GPU や必要なドライバーがない環境は起動中に繰り返し調べない。
+            // カーネルの互換性を含む恒久的な利用不可はセッション中に記憶する。
             // メモリ不足などの失敗は次のフレームで再試行する。
             let unavailable = error.1 == CUDA_ERROR_NO_DEVICE
+                || matches!(
+                    *error,
+                    Failure(
+                        "cuModuleLoadData",
+                        CUDA_ERROR_NO_BINARY_FOR_GPU | CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+                    )
+                )
                 || (error.0 == "LoadLibraryExW(nvcuda.dll)"
                     && error.1 == ERROR_MOD_NOT_FOUND as Status)
                 || (error.1 == 0 && error.0.starts_with("cu"));
@@ -401,8 +410,8 @@ mod tests {
     #[test]
     fn retries_after_a_temporary_initialization_failure() {
         let mut state = None;
-        let unavailable = initialize_or_reuse(&mut state, || Err(Failure("cuStreamCreate", 2)));
-        assert!(matches!(unavailable, Err(Failure("cuStreamCreate", 2))));
+        let unavailable = initialize_or_reuse(&mut state, || Err(Failure("cuModuleLoadData", 2)));
+        assert!(matches!(unavailable, Err(Failure("cuModuleLoadData", 2))));
         let initialized = initialize_or_reuse(&mut state, || Ok(17)).unwrap();
         assert_eq!(*initialized, 17);
         assert_eq!(
@@ -426,6 +435,18 @@ mod tests {
             unavailable,
             Err(Failure("cuDeviceGet", CUDA_ERROR_NO_DEVICE))
         ));
+    }
+
+    #[test]
+    fn reuses_an_incompatible_kernel_failure_without_reloading() {
+        for status in [209, 222] {
+            let mut state: Option<Result<(), Failure>> = None;
+            let first =
+                initialize_or_reuse(&mut state, || Err(Failure("cuModuleLoadData", status)));
+            assert!(matches!(first, Err(Failure("cuModuleLoadData", code)) if code == status));
+            let next = initialize_or_reuse(&mut state, || panic!("do not reload incompatible PTX"));
+            assert!(matches!(next, Err(Failure("cuModuleLoadData", code)) if code == status));
+        }
     }
 
     #[test]
