@@ -20,6 +20,14 @@ struct ShutterTransforms {
     Transform transforms[32];
 };
 
+enum ImageFormat : unsigned int {
+    AE_BGRA_F32,
+    PR_BGRA_F32,
+    PR_BGRA_F16,
+    PR_BGRA_8,
+    PR_ARGB_8,
+};
+
 struct Image {
     unsigned long long address;
     long long stride;
@@ -39,9 +47,13 @@ struct Pixel {
 __device__ static char* pixel_address(const Image& image, int x, int y) {
     // AE と Premiere Pro の GPU 画像は、どちらも矩形の上端から行を数える。
     long long row = y - image.rect.top;
-    int pixel_size = image.format == 2 ? 8 : 16;
+    int pixel_size = image.format >= PR_BGRA_8 ? 4 : image.format == PR_BGRA_F16 ? 8 : 16;
     return reinterpret_cast<char*>(image.address) + row * image.stride
         + (long long)(x - image.rect.left) * pixel_size;
+}
+
+__device__ static bool straight_alpha(const Image& image) {
+    return image.format != AE_BGRA_F32 && image.format != PR_ARGB_8;
 }
 
 __device__ static Pixel raw_pixel(const Image& image, int x, int y, bool premultiply) {
@@ -51,15 +63,17 @@ __device__ static Pixel raw_pixel(const Image& image, int x, int y, bool premult
     const char* address = pixel_address(image, x, y);
     Pixel sample;
     for (int i = 0; i < 4; ++i) {
-        int index = i == 3 ? 3 : 2 - i;
-        if (image.format == 2) {
+        int index = image.format == PR_ARGB_8 ? (i + 1) % 4 : i == 3 ? 3 : 2 - i;
+        if (image.format == PR_BGRA_F16) {
             unsigned short half = reinterpret_cast<const unsigned short*>(address)[index];
             asm("cvt.f32.f16 %0, %1;" : "=f"(sample.channels[i]) : "h"(half));
+        } else if (image.format >= PR_BGRA_8) {
+            sample.channels[i] = (float)reinterpret_cast<const unsigned char*>(address)[index] / 255.0f;
         } else {
             sample.channels[i] = reinterpret_cast<const float*>(address)[index];
         }
     }
-    if (premultiply && image.format != 0) {
+    if (premultiply && straight_alpha(image)) {
         for (int i = 0; i < 3; ++i) sample.channels[i] *= sample.channels[3];
     }
     return sample;
@@ -67,14 +81,14 @@ __device__ static Pixel raw_pixel(const Image& image, int x, int y, bool premult
 
 __device__ static void write_pixel(const Image& image, int x, int y, Pixel sample, bool unpremultiply) {
     char* address = pixel_address(image, x, y);
-    if (unpremultiply && image.format != 0) {
+    if (unpremultiply && straight_alpha(image)) {
         for (int i = 0; i < 3; ++i) {
             sample.channels[i] = sample.channels[3] > 0 ? sample.channels[i] / sample.channels[3] : 0;
         }
     }
     for (int i = 0; i < 4; ++i) {
-        int index = i == 3 ? 3 : 2 - i;
-        if (image.format == 2) {
+        int index = image.format == PR_ARGB_8 ? (i + 1) % 4 : i == 3 ? 3 : 2 - i;
+        if (image.format == PR_BGRA_F16) {
             unsigned short half;
             float value = sample.channels[i];
             // 露出が半精度の表現域を超えた場合、有限値のまま格納する。
@@ -83,6 +97,9 @@ __device__ static void write_pixel(const Image& image, int x, int y, Pixel sampl
             }
             asm("cvt.rn.f16.f32 %0, %1;" : "=h"(half) : "f"(value));
             reinterpret_cast<unsigned short*>(address)[index] = half;
+        } else if (image.format >= PR_BGRA_8) {
+            float byte = fminf(1.0f, fmaxf(0.0f, sample.channels[i])) * 255.0f;
+            reinterpret_cast<unsigned char*>(address)[index] = (unsigned char)roundf(byte);
         } else {
             reinterpret_cast<float*>(address)[index] = sample.channels[i];
         }
