@@ -7,6 +7,7 @@ pub(crate) fn classic(
     output: &mut ae::Layer,
     settings: Settings,
     params: &ae::Parameters<controls::Id>,
+    #[cfg(all(windows, feature = "cuda"))] renderer: &crate::cuda::software::Renderer,
 ) -> Result<(), ae::Error> {
     let bounds = rectangle(source)?;
     let preview = preview(input);
@@ -16,6 +17,17 @@ pub(crate) fn classic(
         [input.width() as f32, input.height() as f32]
     };
     let plan = sampled_frame(input, settings, params)?.prepare(bounds, source_size, preview);
+    #[cfg(all(windows, feature = "cuda"))]
+    if input.is_premiere()
+        && !plan.identity()
+        && source.width() > 0
+        && source.height() > 0
+        && output.width() > 0
+        && output.height() > 0
+        && render_software_cuda(input, source, output, &plan, renderer)?
+    {
+        return Ok(());
+    }
     render(input, source, output, &plan)
 }
 
@@ -230,7 +242,7 @@ fn preview(input: ae::InData) -> [f32; 2] {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
     Argb8,
     Argb16,
@@ -366,7 +378,212 @@ impl Layout {
     }
 }
 
+#[cfg(all(windows, feature = "cuda"))]
+fn render_software_cuda(
+    input: ae::InData,
+    source: &ae::Layer,
+    output: &mut ae::Layer,
+    plan: &RenderPlan,
+    renderer: &crate::cuda::software::Renderer,
+) -> Result<bool, ae::Error> {
+    use crate::cuda::{Format as CudaFormat, software};
+
+    let source_layout = Layout::new(input, source)?;
+    let target_layout = Layout::new(input, output)?;
+    let layout = |layout: Layout| {
+        let format = match layout.format {
+            Format::Bgra32 => CudaFormat::PrBgraF32,
+            Format::Bgra8 => CudaFormat::PrBgra8,
+            Format::Argb8 => CudaFormat::PrArgb8,
+            _ => return None,
+        };
+        Some(software::HostLayout {
+            rect: layout.rect,
+            stride: layout.stride,
+            upside_down: layout.upside_down,
+            format,
+        })
+    };
+    let (Some(source_cuda), Some(target_cuda)) = (layout(source_layout), layout(target_layout))
+    else {
+        return Ok(false);
+    };
+
+    input.interact().abort()?;
+    #[cfg(feature = "benchmark")]
+    let started = std::time::Instant::now();
+    let mut timings = software::Timings::default();
+    let attempted = match renderer.lock() {
+        Ok(mut renderer) => {
+            input.interact().abort()?;
+            renderer.render(
+                source_cuda,
+                source.buffer(),
+                target_cuda,
+                output.buffer_mut(),
+                plan,
+                &mut timings,
+            )
+        }
+        Err(error) => Err(error),
+    };
+    #[cfg(feature = "benchmark")]
+    {
+        let status = if attempted.is_ok() { "ok" } else { "fallback" };
+        crate::benchmark::event(
+            "cpu_callback_cuda",
+            format_args!(
+                "clip_s={:.6}\twidth={}\theight={}\tactive_transforms={}\tinput_format={:?}\toutput_format={:?}\tupload_us={}\tkernel_us={}\tdownload_us={}\ttotal_us={}\tstatus={status}\tresult={attempted:?}",
+                seconds(input),
+                output.width(),
+                output.height(),
+                plan.transforms().len(),
+                source_cuda.format,
+                target_cuda.format,
+                timings.upload_us,
+                timings.kernel_us,
+                timings.download_us,
+                started.elapsed().as_micros(),
+            ),
+        );
+    }
+    input.interact().abort()?;
+    #[cfg(feature = "benchmark")]
+    if attempted.is_ok()
+        && crate::benchmark::take_comparison_frame(output.width(), output.height(), seconds(input))
+    {
+        compare_software_cuda_frame(
+            input,
+            source_layout,
+            source.buffer(),
+            target_layout,
+            output.buffer(),
+            plan,
+        )?;
+    }
+    Ok(attempted.is_ok())
+}
+
+#[cfg(all(windows, feature = "cuda", feature = "benchmark"))]
+fn compare_software_cuda_frame(
+    input: ae::InData,
+    source_layout: Layout,
+    source: &[u8],
+    target_layout: Layout,
+    actual: &[u8],
+    plan: &RenderPlan,
+) -> Result<(), ae::Error> {
+    let mut reference = Vec::new();
+    let started = std::time::Instant::now();
+    let rendered = reference
+        .try_reserve_exact(actual.len())
+        .map_err(|_| ae::Error::OutOfMemory)
+        .and_then(|_| {
+            reference.resize(actual.len(), 0);
+            render_pixels_into(
+                input,
+                source_layout,
+                source,
+                target_layout,
+                &mut reference,
+                plan,
+            )
+        });
+    let reference_us = started.elapsed().as_micros();
+    if let Err(error) = rendered {
+        crate::benchmark::event(
+            "cpu_callback_cuda_compare",
+            format_args!(
+                "clip_s={:.6}\tstatus=error\treference_us={reference_us}\tresult={error:?}",
+                seconds(input)
+            ),
+        );
+        return Err(error);
+    }
+
+    let format = target_layout.format;
+    let indices = format.indices();
+    let size = format.bytes_per_pixel();
+    let raw_component = |pixel: &[u8], index: usize| match format {
+        Format::Argb8 | Format::Bgra8 => f64::from(pixel[index]),
+        Format::Argb16 => f64::from(u16::from_ne_bytes(
+            pixel[index * 2..index * 2 + 2].try_into().unwrap(),
+        )),
+        Format::Argb32 | Format::Bgra32 => f64::from(f32::from_ne_bytes(
+            pixel[index * 4..index * 4 + 4].try_into().unwrap(),
+        )),
+    };
+    let mut different_pixels = 0;
+    let mut max_diff_rgba = [0.0_f64; 4];
+    let row_size = target_layout.rect.width() as usize * size;
+    for y in target_layout.rect.top..target_layout.rect.bottom {
+        let start = target_layout.row(y);
+        let row = start..start + row_size;
+        for (gpu, cpu) in actual[row.clone()]
+            .chunks_exact(size)
+            .zip(reference[row].chunks_exact(size))
+        {
+            let mut different = false;
+            for (channel, index) in indices.into_iter().enumerate() {
+                let a = raw_component(gpu, index);
+                let b = raw_component(cpu, index);
+                if a != b && a.to_bits() != b.to_bits() {
+                    different = true;
+                    let diff = if a.is_finite() && b.is_finite() {
+                        (a - b).abs()
+                    } else {
+                        f64::INFINITY
+                    };
+                    max_diff_rgba[channel] = max_diff_rgba[channel].max(diff);
+                }
+            }
+            different_pixels += usize::from(different);
+        }
+    }
+    let unit = if size == 16 { "float" } else { "code_value" };
+    crate::benchmark::event(
+        "cpu_callback_cuda_compare",
+        format_args!(
+            "clip_s={:.6}\twidth={}\theight={}\tactive_transforms={}\tformat={format:?}\tunit={unit}\treference_us={reference_us}\tmax_diff_rgba={max_diff_rgba:?}\tdifferent_pixels={different_pixels}\tstatus=ok",
+            seconds(input),
+            target_layout.rect.width(),
+            target_layout.rect.height(),
+            plan.transforms().len(),
+        ),
+    );
+    Ok(())
+}
+
 fn render(
+    input: ae::InData,
+    source: &ae::Layer,
+    output: &mut ae::Layer,
+    plan: &RenderPlan,
+) -> Result<(), ae::Error> {
+    #[cfg(all(windows, feature = "benchmark"))]
+    if input.is_premiere() {
+        let started = std::time::Instant::now();
+        let result = render_pixels(input, source, output, plan);
+        let pixels_us = started.elapsed().as_micros();
+        crate::benchmark::event(
+            "cpu_render",
+            format_args!(
+                "clip_s={:.6}\twidth={}\theight={}\tactive_transforms={}\tidentity={}\tpixels_us={}\tresult={:?}",
+                seconds(input),
+                output.width(),
+                output.height(),
+                plan.transforms().len(),
+                plan.identity(),
+                pixels_us,
+                result
+            ),
+        );
+        return result;
+    }
+    render_pixels(input, source, output, plan)
+}
+
+fn render_pixels(
     input: ae::InData,
     source: &ae::Layer,
     output: &mut ae::Layer,
@@ -382,7 +599,24 @@ fn render(
         return Ok(());
     }
     let source_layout = Layout::new(input, source)?;
-    let source_bytes = source.buffer();
+    render_pixels_into(
+        input,
+        source_layout,
+        source.buffer(),
+        destination,
+        output_bytes,
+        plan,
+    )
+}
+
+fn render_pixels_into(
+    input: ae::InData,
+    source_layout: Layout,
+    source_bytes: &[u8],
+    destination: Layout,
+    output_bytes: &mut [u8],
+    plan: &RenderPlan,
+) -> Result<(), ae::Error> {
     let identity = plan.identity() && source_layout.format == destination.format;
     let pixel_size = destination.format.bytes_per_pixel();
     let read = |x, y| {
@@ -440,4 +674,40 @@ fn render(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows, feature = "cuda", feature = "benchmark"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_reference_comparison_propagates_host_cancellation() {
+        unsafe extern "C" fn abort(_: ae::sys::PF_ProgPtr) -> ae::sys::PF_Err {
+            ae::sys::PF_Interrupt_CANCEL as _
+        }
+
+        // SDK の入力構造体では 0 が未設定、コールバックの None を表す。
+        let mut raw: ae::sys::PF_InData = unsafe { std::mem::zeroed() };
+        raw.inter.abort = Some(abort);
+        let input = ae::InData::from_raw(&raw);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        let layout = Layout {
+            rect,
+            stride: 4,
+            upside_down: false,
+            format: Format::Bgra8,
+        };
+        let plan = Settings::default().prepare_frame(0.0, rect, [1.0; 2], [1.0; 2], None, &[]);
+        let source = [4, 3, 2, 255];
+        let output = [8, 6, 4, 255];
+        assert!(matches!(
+            compare_software_cuda_frame(input, layout, &source, layout, &output, &plan),
+            Err(ae::Error::InterruptCancel)
+        ));
+    }
 }

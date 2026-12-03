@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 cuda = ["dep:premiere"]
+benchmark = []
 
 [dependencies]
 kinejolt-core = { path = "../core" }
