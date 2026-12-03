@@ -93,9 +93,9 @@ Adobe アプリを終了し、展開したプラグインを共有の MediaCore 
 
 ### ソースからのビルド
 
-対象は After Effects 27 と Premiere Pro 27 です。Windows x64 は CPU と対応 NVIDIA デバイスでの CUDA、macOS 15 以降の Apple Silicon は CPU を対象にしています。macOS の検証はビルド、テストとバンドル検査までです。
+対象は After Effects 27 と Premiere Pro 27 です。Windows x64 と macOS 15 以降の Apple Silicon は CPU と wgpu に対応し、Windows ではホストが提供する CUDA フレームも描画できます。macOS の検証はビルド、テストとバンドル検査までです。
 
-Windows の Premiere Pro では、CPU 側の画像バッファを受け取った場合も、対応する NVIDIA デバイスに画像を転送して CUDA で描画できます。CUDA を利用できないフレームは CPU で描画します。
+After Effects と Premiere Pro では、CPU 側の画像バッファを受け取ったフレームを wgpu で描画します。wgpu の利用に失敗したフレームは CPU で描画します。
 
 リポジトリのルートで実行します。Rust のツールチェーンは rust-toolchain.toml で指定します。梱包に Python 3 を使用します。
 
@@ -131,20 +131,22 @@ cargo run --locked --release -p kinejolt-cli --features cuda -- bench --backend 
 
 `--backend both` は PNG への変換前の BGRA 8 bit または BGRA 32f の全画素を照合します。恒等描画の画素差は 0、8 bit の効果描画は 1 階調、32f の効果描画は絶対差 0.0001 に参照値と比較値の大きい方の絶対値の 0.01% を加えた範囲を許容します。許容範囲を超えたり、CUDA を利用できなかったりした場合は非ゼロで終了します。CLI で得た値は一枚ずつ描画した結果で、ホストの再生時は先読みやホスト側の待ち時間も加わります。
 
-### Premiere の CPU コールバックを計測する
+### wgpu の描画と比較
 
-Windows のビルド環境で `python scripts/package.py --benchmark` を実行すると、CUDA を有効にした Release ビルドを `dist/benchmark/Kinejolt.aex` に作ります。
+Windows では Vulkan、Apple Silicon の macOS では Metal を使い、ホストから CPU メモリ上で渡されたフレームを wgpu で描画します。ホスト提供の CUDA フレームは対応する Adobe の GPU コールバックで直接描画します。wgpu の初期化、転送、描画または読み戻しに失敗した場合は、同じ入力と描画計画で CPU 描画を実行します。
 
-計測版を配置して Premiere Pro を起動すると、`%TEMP%\Kinejolt-premiere-benchmark-<PID>-<作成時刻>.tsv` に記録が出ます。同じ区間を再生すると、CPU コールバックで行った CUDA 描画を確認できます。
+Windows で CUDA 付きの開発用 CLI をビルドすると、同じ入力で CPU、従来の Premiere CPU コールバックで使っていた転送込み CUDA、wgpu の三つを比較できます。
 
-- `cpu_render` は CPU で画素を処理した時間を示します。時間の単位はマイクロ秒です。
-- `cpu_callback_cuda` は Premiere の CPU コールバックから CUDA を試した結果です。`status=ok` は転送と描画の完了、`status=fallback` は CPU 描画への切り替えを示します。`upload_us`、`kernel_us`、`download_us` は入力転送、CUDA 描画、出力転送の時間です。`total_us` は初期化と描画待ちを含む経過時間です。
+```powershell
+cargo run --locked --release -p kinejolt-cli --features cuda -- bench --backend all --pattern chart --size 1920x1080 --format bgra32f --preset rgb-glitch --fps 24 --frame 12 --frames 2 --repeat 5 --report gpu.json
+```
 
-画素差も確認する場合は、Premiere Pro を起動するプロセスで `KINEJOLT_BENCHMARK_COMPARE_CUDA` に `1920x1080@0.542208,1920x1080@1.209542` のように解像度とクリップ内時刻（秒）を指定します。最大8件を指定でき、条件に一致した各フレームを一度だけ比較します。`cpu_callback_cuda_compare` は同じ入力と描画計画を CPU で描画し、基準描画時間 `reference_us`、各 RGBA 成分の最大絶対差 `max_diff_rgba`、差のある画素数 `different_pixels` を記録します。性能計測ではこの環境変数を外してください。
+`--backend wgpu` は wgpu のみ、`--backend cpu-wgpu` は CPU と wgpu の比較を行います。`render --backend wgpu` は一枚を PNG に出力します。wgpu の時間は CPU メモリからの入力転送、実行、読み戻しと出力コピーを含みます。CLI が GPU を指定した場合は、その経路のエラーを終了コードに反映します。
 
-### 新しいバージョンの配布
 
-配布する `main` のコミットに `v0.1.0` のような `vX.Y.Z` 形式のタグを付けて GitHub にプッシュすると、CI がタグのコミットをビルドし、両 OS の ZIP を下書き Release に添付します。CI の成功と Assets の2件を確認し、GitHub Releases で下書きを公開します。
+### Adobe ホストの描画経路を調べる
+
+Windows で `python scripts/package.py --benchmark` を実行すると、計測版を `dist/benchmark/Kinejolt.aex` に作ります。計測版の描画結果と失敗理由は `%TEMP%/Kinejolt-benchmark-*.tsv` の `wgpu_render` と `cpu_render` で確認できます。
 
 ## ライセンス
 

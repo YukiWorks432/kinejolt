@@ -28,6 +28,9 @@ enum Backend {
     Cpu,
     Cuda,
     Both,
+    Wgpu,
+    CpuWgpu,
+    All,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -45,14 +48,22 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
         BenchFormat::Bgra8 => Format::Bgra8,
         BenchFormat::Bgra32f => Format::Bgra32,
     };
-    let mut cuda = (options.backend != Backend::Cpu)
+    let backend = options.backend;
+    let cpu_requested = matches!(
+        backend,
+        Backend::Cpu | Backend::Both | Backend::CpuWgpu | Backend::All
+    );
+    let mut cuda = matches!(backend, Backend::Cuda | Backend::Both | Backend::All)
         .then(Cuda::new)
         .transpose()?;
+    let wgpu =
+        matches!(backend, Backend::Wgpu | Backend::CpuWgpu | Backend::All).then(Wgpu::default);
     let started = Instant::now();
     let source = frame.input(format)?;
     let input_us = elapsed_us(started);
-    let mut cpu_output = source.empty_like()?;
+    let mut cpu_output = cpu_requested.then(|| source.empty_like()).transpose()?;
     let mut cuda_output = cuda.as_ref().map(|_| source.empty_like()).transpose()?;
+    let mut wgpu_output = wgpu.as_ref().map(|_| source.empty_like()).transpose()?;
     let values = frame.values();
     let mut frames = Vec::new();
     frames.try_reserve_exact(options.frames as usize)?;
@@ -64,11 +75,12 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
         let prepare_us = elapsed_us(started);
         let mut cpu = None;
         let mut gpu = None;
+        let mut wgpu_measurement = None;
         let cold = index == frame.frame;
-        if options.backend != Backend::Cuda {
+        if let Some(output) = cpu_output.as_mut() {
             cpu = Some(measure(cold, &options, || {
                 let started = Instant::now();
-                render_cpu(&source, &mut cpu_output, &plan)?;
+                render_cpu(&source, output, &plan)?;
                 Ok(json!({ "total_us": elapsed_us(started) }))
             })?);
         }
@@ -78,22 +90,38 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
             })?);
         }
 
-        let comparison = if options.backend == Backend::Both {
-            let output = cuda_output.as_mut().unwrap();
-            // 描画速度を記録した後、同じ入力で照合専用の描画を行う。
-            render_cpu(&source, &mut cpu_output, &plan)?;
-            cuda.as_mut().unwrap().render(&source, output, &plan)?;
-            let diff = compare(&cpu_output, output, plan.identity());
-            failed |= diff["out_of_tolerance_pixels"] != 0;
-            Some(diff)
-        } else {
-            None
-        };
+        if let (Some(wgpu), Some(output)) = (&wgpu, &mut wgpu_output) {
+            wgpu_measurement = Some(measure(cold, &options, || {
+                wgpu.render(&source, output, &plan)
+            })?);
+        }
+
+        let mut comparison = None;
+        let mut wgpu_comparison = None;
+        if let Some(cpu) = cpu_output.as_mut()
+            && (cuda.is_some() || wgpu.is_some())
+        {
+            // 計測後に、同じ入力で照合用の出力を作る。
+            render_cpu(&source, cpu, &plan)?;
+            if let (Some(cuda), Some(output)) = (&mut cuda, &mut cuda_output) {
+                cuda.render(&source, output, &plan)?;
+                let diff = compare(cpu, output, plan.identity());
+                failed |= diff["out_of_tolerance_pixels"] != 0;
+                comparison = Some(diff);
+            }
+            if let (Some(wgpu), Some(output)) = (&wgpu, &mut wgpu_output) {
+                wgpu.render(&source, output, &plan)?;
+                let diff = compare(cpu, output, plan.identity());
+                failed |= diff["out_of_tolerance_pixels"] != 0;
+                wgpu_comparison = Some(diff);
+            }
+        }
 
         frames.push(json!({
             "frame": index, "prepare_us": prepare_us,
             "identity": plan.identity(), "active_transforms": plan.transforms().len(),
             "cpu": cpu, "cuda": gpu, "comparison": comparison,
+            "wgpu": wgpu_measurement, "wgpu_comparison": wgpu_comparison,
         }));
     }
     let parameter_values: std::collections::BTreeMap<_, _> = values
@@ -112,7 +140,7 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
         "version": env!("CARGO_PKG_VERSION"), "revision": option_env!("KINEJOLT_REVISION"),
         "profile": env!("KINEJOLT_PROFILE"), "cuda_enabled": cfg!(all(windows, feature = "cuda")),
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "cpu": cpu_name(),
-        "cuda_device": cuda.as_ref().and_then(Cuda::device),
+        "cuda_device": cuda.as_ref().and_then(Cuda::device), "wgpu_device": wgpu.as_ref().and_then(Wgpu::device),
         "input": frame.input, "pattern": frame.pattern.map(|value| value.to_possible_value().unwrap().get_name().to_owned()),
         "input_fnv1a64": format!("{hash:016x}"), "input_us": input_us,
         "width": rect.width(), "height": rect.height(), "format": options.format.to_possible_value().unwrap().get_name(),
@@ -127,7 +155,7 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
     }
     for entry in frames {
         print!("フレーム {}", entry["frame"]);
-        for backend in ["cpu", "cuda"] {
+        for backend in ["cpu", "cuda", "wgpu"] {
             if !entry[backend].is_null() {
                 print!(
                     "  {} {:.1} µs (p95 {:.1} µs)",
@@ -137,21 +165,24 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
                 );
             }
         }
-        if let (Some(cpu), Some(cuda)) = (
-            entry["cpu"]["median_us"].as_f64(),
-            entry["cuda"]["median_us"].as_f64(),
-        ) && cuda > 0.0
-        {
-            print!(
-                "  CPU/CUDA {:.2} 倍  許容差超過 {} 画素",
-                cpu / cuda,
-                entry["comparison"]["out_of_tolerance_pixels"]
-            );
+        if let Some(cpu) = entry["cpu"]["median_us"].as_f64() {
+            for (backend, comparison_key) in [("cuda", "comparison"), ("wgpu", "wgpu_comparison")] {
+                if let Some(gpu) = entry[backend]["median_us"].as_f64()
+                    && gpu > 0.0
+                {
+                    print!(
+                        "  CPU/{} {:.2} 倍  許容差超過 {} 画素",
+                        backend.to_uppercase(),
+                        cpu / gpu,
+                        entry[comparison_key]["out_of_tolerance_pixels"]
+                    );
+                }
+            }
         }
         println!();
     }
     if failed {
-        return Err("CPU と CUDA の描画結果が許容差を超えました".into());
+        return Err("CPU 参照との画素差が許容範囲を超えました".into());
     }
     Ok(())
 }
@@ -382,6 +413,47 @@ fn nvidia_driver_version() -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_owned)
+}
+
+#[derive(Default)]
+pub struct Wgpu {
+    #[cfg(any(windows, target_os = "macos"))]
+    renderer: kinejolt_wgpu::Renderer,
+}
+
+impl Wgpu {
+    pub fn render(&self, source: &Frame, target: &mut Frame, plan: &RenderPlan) -> Result<Value> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let started = Instant::now();
+            self.renderer
+                .render(
+                    source.layout,
+                    &source.bytes,
+                    target.layout,
+                    &mut target.bytes,
+                    plan,
+                )
+                .map_err(|error| format!("wgpu: {error}"))?;
+            Ok(json!({"total_us": elapsed_us(started)}))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (source, target, plan);
+            Err("wgpu 描画は Windows と macOS で利用できます".into())
+        }
+    }
+
+    fn device(&self) -> Option<Value> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let adapter = self.renderer.adapter()?;
+            Some(json!({ "name": adapter.name, "driver": adapter.driver,
+                "driver_info": adapter.driver_info, "backend": format!("{:?}", adapter.backend) }))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        None
+    }
 }
 
 #[cfg(all(test, windows, feature = "cuda"))]

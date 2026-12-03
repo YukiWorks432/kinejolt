@@ -76,6 +76,7 @@ enum Pattern {
 enum RenderBackend {
     Cpu,
     Cuda,
+    Wgpu,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -129,6 +130,9 @@ fn run(cli: Cli) -> Result<()> {
                 RenderBackend::Cpu => render_cpu(&source, &mut result, &plan)?,
                 RenderBackend::Cuda => {
                     bench::Cuda::new()?.render(&source, &mut result, &plan)?;
+                }
+                RenderBackend::Wgpu => {
+                    bench::Wgpu::default().render(&source, &mut result, &plan)?;
                 }
             }
             result.write_png(&output)
