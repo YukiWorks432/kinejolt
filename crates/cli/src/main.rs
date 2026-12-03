@@ -152,23 +152,19 @@ impl FrameArgs {
         let preset = self
             .preset
             .and_then(|preset| parameters::preset_values(preset.choice()));
-        let overrides: HashMap<_, _> = self.overrides.iter().copied().collect();
-        SPECS
+        let mut values: HashMap<_, _> = SPECS
             .iter()
             .filter(|spec| value_parameter(spec.id))
             .map(|&spec| {
-                let value = overrides
-                    .get(&spec.id)
-                    .copied()
-                    .unwrap_or_else(|| match preset {
-                        Some(values) if spec.id != Id::Amount => {
-                            parameters::preset_value(values, spec)
-                        }
-                        _ => spec.initial_value(),
-                    });
+                let value = match preset {
+                    Some(values) if spec.id != Id::Amount => parameters::preset_value(values, spec),
+                    _ => spec.initial_value(),
+                };
                 (spec.id, value)
             })
-            .collect()
+            .collect();
+        values.extend(self.overrides.iter().copied());
+        values
     }
 
     fn plan(&self, index: u32, rect: Rect, values: &HashMap<Id, f64>) -> RenderPlan {

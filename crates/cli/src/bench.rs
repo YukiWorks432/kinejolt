@@ -254,8 +254,34 @@ fn cpu_name() -> Option<String> {
             .status
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).trim().into())
+    } else if cfg!(windows) {
+        let name = std::env::var_os("SystemRoot").and_then(|root| {
+            let program = std::path::PathBuf::from(root).join("System32/reg.exe");
+            let output = std::process::Command::new(program)
+                .args([
+                    "query",
+                    r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                    "/v",
+                    "ProcessorNameString",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|line| {
+                    let (_, name) = line
+                        .trim_start()
+                        .strip_prefix("ProcessorNameString")?
+                        .split_once("REG_SZ")?;
+                    Some(name.trim().to_owned())
+                })
+        });
+        name.or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
     } else {
-        std::env::var("PROCESSOR_IDENTIFIER").ok()
+        None
     }
 }
 
