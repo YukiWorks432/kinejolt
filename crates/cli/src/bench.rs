@@ -356,7 +356,7 @@ impl Cuda {
             let renderer = self.renderer.lock().ok()?;
             let (name, version) = renderer.device_info().ok()?;
             Some(json!({
-                "driver_version": nvidia_driver_version(&name),
+                "driver_version": nvidia_driver_version(),
                 "name": name,
                 "driver_api_version": version,
             }))
@@ -367,11 +367,11 @@ impl Cuda {
 }
 
 #[cfg(all(windows, feature = "cuda"))]
-fn nvidia_driver_version(device: &str) -> Option<String> {
+fn nvidia_driver_version() -> Option<String> {
     let program =
         std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/nvidia-smi.exe");
     let output = std::process::Command::new(program)
-        .args(["--query-gpu=name,driver_version", "--format=csv,noheader"])
+        .args(["--query-gpu=driver_version", "--format=csv,noheader"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -379,10 +379,9 @@ fn nvidia_driver_version(device: &str) -> Option<String> {
     }
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .find_map(|line| {
-            let (name, version) = line.rsplit_once(',')?;
-            (name.trim() == device).then(|| version.trim().to_owned())
-        })
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(all(test, windows, feature = "cuda"))]
@@ -423,8 +422,10 @@ mod tests {
                 settings.motion.amount = amount;
                 let plan =
                     settings.prepare_frame(0.0, source.rect(), [2.0, 1.0], [1.0; 2], None, &[]);
+                target.bytes.fill(0xff);
                 render_cpu(&source, &mut target, &plan)?;
                 assert_eq!(target.bytes, expected, "CPU {format:?}, amount={amount}");
+                target.bytes.fill(0xff);
                 cuda.render(&source, &mut target, &plan)?;
                 assert_eq!(target.bytes, expected, "CUDA {format:?}, amount={amount}");
             }
