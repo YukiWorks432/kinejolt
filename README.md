@@ -143,10 +143,13 @@ cargo run --locked --release -p kinejolt-cli --features cuda -- bench --backend 
 
 `--backend wgpu` は wgpu のみ、`--backend cpu-wgpu` は CPU と wgpu の比較を行います。`render --backend wgpu` は一枚を PNG に出力します。wgpu の時間は CPU メモリからの入力転送、実行、読み戻しと出力コピーを含みます。CLI が GPU を指定した場合は、その経路のエラーを終了コードに反映します。
 
-
 ### Adobe ホストの描画経路を調べる
 
-Windows で `python scripts/package.py --benchmark` を実行すると、計測版を `dist/benchmark/Kinejolt.aex` に作ります。計測版の描画結果と失敗理由は `%TEMP%/Kinejolt-benchmark-*.tsv` の `wgpu_render` と `cpu_render` で確認できます。
+Windows で `python scripts/package.py --benchmark` を実行すると、計測版を `dist/benchmark/Kinejolt.aex` に作ります。計測版の描画結果と失敗理由は `%TEMP%/Kinejolt-benchmark-*.tsv` の `native_cuda`、`wgpu_render`、`cpu_render` で確認できます。
+
+### 新しいバージョンの配布
+
+配布する `main` のコミットに `v0.1.0` のような `vX.Y.Z` 形式のタグを付けて GitHub にプッシュすると、CI がタグのコミットをビルドし、両 OS の ZIP を下書き Release に添付します。CI の成功と Assets の2件を確認し、GitHub Releases で下書きを公開します。
 
 ## ライセンス
 

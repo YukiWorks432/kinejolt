@@ -15,7 +15,12 @@ use wgpu::{Buffer, BufferUsages, Device, ErrorFilter};
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Default)]
-pub struct Renderer(Mutex<Option<Context>>);
+pub struct Renderer(Mutex<Option<Result<Context>>>);
+
+enum InitError {
+    Unavailable(String),
+    Retry(String),
+}
 
 impl Renderer {
     pub fn render(
@@ -29,25 +34,30 @@ impl Renderer {
         let mut state = self.0.lock().map_err(|error| error.to_string())?;
         if state
             .as_ref()
+            .and_then(|result| result.as_ref().ok())
             .is_some_and(|context| context.lost.load(Ordering::Acquire))
         {
             *state = None;
         }
         if state.is_none() {
-            *state = Some(Context::new()?);
+            *state = Some(match Context::new() {
+                Ok(context) => Ok(context),
+                // GPU がない環境ではフレームごとの探索を避ける。
+                Err(InitError::Unavailable(error)) => Err(error),
+                Err(InitError::Retry(error)) => return Err(error),
+            });
         }
         state
             .as_mut()
             .unwrap()
+            .as_mut()
+            .map_err(|error| error.clone())?
             .render(source_layout, source, target_layout, target, plan)
     }
 
     pub fn adapter(&self) -> Option<wgpu::AdapterInfo> {
-        self.0
-            .lock()
-            .ok()?
-            .as_ref()
-            .map(|context| context.adapter.clone())
+        let state = self.0.lock().ok()?;
+        Some(state.as_ref()?.as_ref().ok()?.adapter.clone())
     }
 }
 
@@ -65,7 +75,7 @@ struct Context {
 }
 
 impl Context {
-    fn new() -> Result<Self> {
+    fn new() -> std::result::Result<Self, InitError> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = if cfg!(windows) {
             wgpu::Backends::VULKAN
@@ -77,10 +87,18 @@ impl Context {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))
-        .map_err(error_text)?;
+        .map_err(|error| {
+            if matches!(error, wgpu::RequestAdapterError::NotFound { .. }) {
+                InitError::Unavailable(error.to_string())
+            } else {
+                InitError::Retry(error.to_string())
+            }
+        })?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
-            return Err("wgpu に対応するハードウェア GPU が見つかりません".into());
+            return Err(InitError::Unavailable(
+                "wgpu に対応するハードウェア GPU が見つかりません".into(),
+            ));
         }
         let limits = adapter.limits();
         let (device, queue) = block(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -92,7 +110,7 @@ impl Context {
             },
             ..Default::default()
         }))
-        .map_err(error_text)?;
+        .map_err(|error| InitError::Retry(error.to_string()))?;
         let lost = Arc::new(AtomicBool::new(false));
         let callback = lost.clone();
         device.set_device_lost_callback(move |_, _| callback.store(true, Ordering::Release));
@@ -123,7 +141,8 @@ impl Context {
                 source: wgpu::ShaderSource::Wgsl(include_str!("render.wgsl").into()),
             });
             Ok((layout, shared, shader))
-        })?;
+        })
+        .map_err(InitError::Retry)?;
         Ok(Self {
             device,
             queue,
@@ -254,9 +273,7 @@ impl Context {
                         timeout: Some(Duration::from_secs(10)),
                     })
                     .map_err(error_text)?;
-                rx.recv_timeout(Duration::from_millis(50))
-                    .map_err(error_text)?
-                    .map_err(error_text)
+                rx.try_recv().map_err(error_text)?.map_err(error_text)
             });
 
         if result.is_err() || self.lost.load(Ordering::Acquire) {
