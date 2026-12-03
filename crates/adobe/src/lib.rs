@@ -2,6 +2,8 @@ use after_effects as ae;
 
 #[cfg(all(windows, feature = "cuda"))]
 mod ae_cuda;
+#[cfg(all(windows, feature = "benchmark"))]
+mod benchmark;
 mod controls;
 mod cpu;
 #[cfg(all(windows, feature = "cuda"))]
@@ -16,6 +18,8 @@ use controls::Id;
 #[derive(Default)]
 struct Plugin {
     id: std::sync::OnceLock<ae::aegp::PluginId>,
+    #[cfg(all(windows, feature = "cuda"))]
+    premiere_cuda: cuda::software::Renderer,
 }
 
 ae::define_effect!(Plugin, (), Id);
@@ -57,6 +61,11 @@ impl AdobePluginGlobal for Plugin {
     ) -> Result<(), ae::Error> {
         match command {
             ae::Command::GlobalSetup if input.is_premiere() => {
+                #[cfg(all(windows, feature = "benchmark"))]
+                benchmark::event(
+                    "premiere_setup",
+                    format_args!("cuda_build={}", cfg!(feature = "cuda")),
+                );
                 let suite = ae::pf::suites::PixelFormat::new()?;
                 suite.clear_supported_pixel_formats(input.effect_ref())?;
                 suite.add_supported_pixel_format(
@@ -86,7 +95,15 @@ impl AdobePluginGlobal for Plugin {
                 mut out_layer,
             } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;
-                cpu::classic(input, &in_layer, &mut out_layer, settings, params)?;
+                cpu::classic(
+                    input,
+                    &in_layer,
+                    &mut out_layer,
+                    settings,
+                    params,
+                    #[cfg(all(windows, feature = "cuda"))]
+                    &self.premiere_cuda,
+                )?;
             }
             ae::Command::SmartPreRender { mut extra } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;
