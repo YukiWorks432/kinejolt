@@ -329,9 +329,80 @@ impl Cuda {
         {
             let renderer = self.renderer.lock().ok()?;
             let (name, version) = renderer.device_info().ok()?;
-            Some(json!({ "name": name, "driver_api_version": version }))
+            Some(json!({
+                "driver_version": nvidia_driver_version(&name),
+                "name": name,
+                "driver_api_version": version,
+            }))
         }
         #[cfg(not(all(windows, feature = "cuda")))]
         None
+    }
+}
+
+#[cfg(all(windows, feature = "cuda"))]
+fn nvidia_driver_version(device: &str) -> Option<String> {
+    let program =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/nvidia-smi.exe");
+    let output = std::process::Command::new(program)
+        .args(["--query-gpu=name,driver_version", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (name, version) = line.rsplit_once(',')?;
+            (name.trim() == device).then(|| version.trim().to_owned())
+        })
+}
+
+#[cfg(all(test, windows, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use kinejolt_core::{Mode, Settings};
+
+    #[test]
+    #[ignore = "対応する Windows NVIDIA デバイスが必要"]
+    fn real_cuda_and_cpu_match_known_identity_and_exposure_pixels() -> Result<()> {
+        let mut cuda = Cuda::new()?;
+        let mut settings = Settings::default();
+        settings.motion.mode = Mode::Static;
+        settings.exposure.value.ev = 1.0;
+
+        for (format, input, exposed) in [
+            (
+                Format::Bgra8,
+                vec![10, 20, 30, 128, 7, 8, 9, 0],
+                vec![20, 40, 60, 128, 0, 0, 0, 0],
+            ),
+            (
+                Format::Bgra32,
+                [-0.25f32, 0.25, 1.5, 0.5, 0.125, -0.5, 2.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
+                [-0.5f32, 0.5, 3.0, 0.5, 0.0, 0.0, 0.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
+            ),
+        ] {
+            let mut source = Frame::chart(2, 1, format)?;
+            source.bytes.copy_from_slice(&input);
+            let mut target = source.empty_like()?;
+            for (amount, expected) in [(0.0, input), (1.0, exposed)] {
+                settings.motion.amount = amount;
+                let plan =
+                    settings.prepare_frame(0.0, source.rect(), [2.0, 1.0], [1.0; 2], None, &[]);
+                render_cpu(&source, &mut target, &plan)?;
+                assert_eq!(target.bytes, expected, "CPU {format:?}, amount={amount}");
+                cuda.render(&source, &mut target, &plan)?;
+                assert_eq!(target.bytes, expected, "CUDA {format:?}, amount={amount}");
+            }
+        }
+        Ok(())
     }
 }
