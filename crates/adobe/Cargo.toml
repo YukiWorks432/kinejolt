@@ -12,10 +12,11 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 cuda = ["dep:premiere", "dep:kinejolt-cuda"]
-benchmark = ["kinejolt-cuda?/benchmark"]
+benchmark = []
 
 [dependencies]
 kinejolt-core = { path = "../core" }
+kinejolt-wgpu = { path = "../wgpu" }
 after-effects = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17" }
 
 [target.'cfg(windows)'.dependencies]

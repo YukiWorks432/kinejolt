@@ -210,6 +210,11 @@ unsafe extern "C" fn render(
         )?;
         let result = make_image(output)
             .and_then(|image| unsafe { kernel.render(input, image, &plan) }.map_err(pr_error));
+        #[cfg(feature = "benchmark")]
+        crate::benchmark::event(
+            "native_cuda",
+            format_args!("host=premiere\tresult={result:?}"),
+        );
         if result.is_err() {
             let _ = ppix.dispose(output);
         } else {

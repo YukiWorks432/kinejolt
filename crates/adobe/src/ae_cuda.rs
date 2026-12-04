@@ -54,7 +54,15 @@ pub(crate) fn render(input: ae::InData, extra: &ae::SmartRenderExtra) -> Result<
         };
         let source = image(source)?;
         let output = image(output)?;
-        unsafe { kernel.render(source, output, plan).map_err(adobe_error) }
+        // GPU コールバックでは SDK が GPU 上の入出力を渡す。
+        // CPU メモリへの再チェックアウトは Smart Render で呼ばれたときに行う。
+        let result = unsafe { kernel.render(source, output, plan) };
+        #[cfg(feature = "benchmark")]
+        crate::benchmark::event(
+            "native_cuda",
+            format_args!("host=after-effects\tresult={result:?}"),
+        );
+        result.map_err(adobe_error)
     })
 }
 
