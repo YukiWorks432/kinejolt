@@ -1,0 +1,15 @@
+[package]
+name = "kinejolt-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+driver = []
+benchmark = ["driver"]
+
+[target.'cfg(windows)'.dependencies]
+kinejolt-core = { path = "../core" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

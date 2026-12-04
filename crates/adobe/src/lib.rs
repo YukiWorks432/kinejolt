@@ -2,12 +2,12 @@ use after_effects as ae;
 
 #[cfg(all(windows, feature = "cuda"))]
 mod ae_cuda;
-#[cfg(all(windows, feature = "benchmark"))]
+#[cfg(feature = "benchmark")]
 mod benchmark;
 mod controls;
 mod cpu;
 #[cfg(all(windows, feature = "cuda"))]
-mod cuda;
+use kinejolt_cuda as cuda;
 mod locale;
 #[cfg(all(windows, feature = "cuda"))]
 mod pr_cuda;
@@ -18,8 +18,7 @@ use controls::Id;
 #[derive(Default)]
 struct Plugin {
     id: std::sync::OnceLock<ae::aegp::PluginId>,
-    #[cfg(all(windows, feature = "cuda"))]
-    premiere_cuda: cuda::software::Renderer,
+    renderer: kinejolt_wgpu::Renderer,
 }
 
 ae::define_effect!(Plugin, (), Id);
@@ -101,21 +100,20 @@ impl AdobePluginGlobal for Plugin {
                     &mut out_layer,
                     settings,
                     params,
-                    #[cfg(all(windows, feature = "cuda"))]
-                    &self.premiere_cuda,
+                    &self.renderer,
                 )?;
             }
             ae::Command::SmartPreRender { mut extra } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;
                 cpu::pre_render(input, &mut extra, settings, params)?;
                 #[cfg(all(windows, feature = "cuda"))]
-                {
-                    let possible = ae_cuda::possible(&extra);
-                    extra.set_gpu_render_possible(possible);
-                }
+                let possible = ae_cuda::possible(&extra);
+                #[cfg(not(all(windows, feature = "cuda")))]
+                let possible = false;
+                extra.set_gpu_render_possible(possible);
             }
             ae::Command::SmartRender { extra } => {
-                cpu::smart(input, &extra)?;
+                cpu::smart(input, &extra, &self.renderer)?;
             }
             #[cfg(all(windows, feature = "cuda"))]
             ae::Command::GpuDeviceSetup { mut extra } => {

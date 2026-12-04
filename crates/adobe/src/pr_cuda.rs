@@ -72,8 +72,9 @@ unsafe extern "C" fn create(pointer: *mut sys::PrGPUFilterInstance) -> sys::prSu
             return Err(pr::Error::NotImplemented);
         }
         // CreateInstance で断ると対象ノードをソフトウェア経路で描画する。
-        let kernel = cuda::Kernel::load(device.outContextHandle, device.outCommandQueueHandle)
-            .map_err(pr_error)?;
+        let kernel =
+            unsafe { cuda::Kernel::load(device.outContextHandle, device.outCommandQueueHandle) }
+                .map_err(pr_error)?;
         instance.ioPrivatePluginData = Box::into_raw(Box::new(kernel)).cast();
         instance.outIsRealtime = 0;
         Ok(())
@@ -186,12 +187,14 @@ unsafe extern "C" fn render(
         // 入力 PPix の全寸法をプレビュー倍率で戻し、px と同じ座標系に揃える。
         let plan = sampled.prepare(rect, rect.unscaled_size(scale), scale);
         let make_image = |frame| {
-            cuda::Image::new(
-                gpu.gpu_ppix_data(frame)?,
-                i64::from(ppix.row_bytes(frame)?),
-                rect,
-                cuda_format,
-            )
+            unsafe {
+                cuda::Image::new(
+                    gpu.gpu_ppix_data(frame)?,
+                    i64::from(ppix.row_bytes(frame)?),
+                    rect,
+                    cuda_format,
+                )
+            }
             .map_err(pr_error)
         };
         let input = make_image(frame)?;
@@ -206,7 +209,12 @@ unsafe extern "C" fn render(
             render.render_field_type(),
         )?;
         let result = make_image(output)
-            .and_then(|image| kernel.render(input, image, &plan).map_err(pr_error));
+            .and_then(|image| unsafe { kernel.render(input, image, &plan) }.map_err(pr_error));
+        #[cfg(feature = "benchmark")]
+        crate::benchmark::event(
+            "native_cuda",
+            format_args!("host=premiere\tresult={result:?}"),
+        );
         if result.is_err() {
             let _ = ppix.dispose(output);
         } else {
@@ -217,7 +225,7 @@ unsafe extern "C" fn render(
 }
 
 fn pr_error(error: cuda::Failure) -> pr::Error {
-    error.report();
+    crate::ae::log::warn!("Kinejolt CUDA: {error}");
     pr::Error::Fail
 }
 

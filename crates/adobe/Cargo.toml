@@ -11,14 +11,16 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-cuda = ["dep:premiere"]
+cuda = ["dep:premiere", "dep:kinejolt-cuda"]
 benchmark = []
 
 [dependencies]
 kinejolt-core = { path = "../core" }
+kinejolt-wgpu = { path = "../wgpu" }
 after-effects = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17" }
 
 [target.'cfg(windows)'.dependencies]
+kinejolt-cuda = { path = "../cuda", optional = true, features = ["driver"] }
 premiere = { git = "https://github.com/virtualritz/after-effects.git", rev = "c2eb86609b293f046b18bc3e18e110dcc9ae9f17", optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Globalization",

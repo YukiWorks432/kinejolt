@@ -1,0 +1,22 @@
+[package]
+name = "kinejolt-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+kinejolt-core = { path = "../core" }
+bytemuck = "1"
+pollster = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
