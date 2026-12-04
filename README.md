@@ -131,6 +131,8 @@ cargo run --locked --release -p kinejolt-cli --features cuda -- bench --backend 
 
 `--backend both` は PNG への変換前の BGRA 8 bit または BGRA 32f の全画素を照合します。恒等描画の画素差は 0、8 bit の効果描画は 1 階調、32f の効果描画は絶対差 0.0001 に参照値と比較値の大きい方の絶対値の 0.01% を加えた範囲を許容します。許容範囲を超えたり、CUDA を利用できなかったりした場合は非ゼロで終了します。CLI で得た値は一枚ずつ描画した結果で、ホストの再生時は先読みやホスト側の待ち時間も加わります。
 
+入力転送直後の待機を省くと、同じ CUDA ストリーム上で入力転送を待つ時間の一部が、カーネル区間の計時に移ります。Windows の GeForce RTX 5080 でフルHDの RGB グリッチ（BGRA 32f）を測ったところ、CPU 参照付きの比較では全体時間の中央値が 0.03〜0.04 ms 短くなりましたが、CUDA 単独の比較では 3 組とも 0.21〜0.79 ms 長くなりました。全体時間の短縮を再現できなかったため、入力転送直後の待機を維持しています。[検証条件](https://github.com/YukiWorks432/kinejolt/issues/29)
+
 ### wgpu の描画と比較
 
 Windows では Vulkan、Apple Silicon の macOS では Metal を使い、ホストから CPU メモリ上で渡されたフレームを wgpu で描画します。ホスト提供の CUDA フレームは対応する Adobe の GPU コールバックで直接描画します。wgpu の初期化、転送、描画または読み戻しに失敗した場合は、同じ入力と描画計画で CPU 描画を実行します。
