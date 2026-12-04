@@ -98,7 +98,7 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
 
         if let (Some(wgpu), Some(output)) = (&wgpu, &mut wgpu_output) {
             wgpu_measurement = Some(measure(cold, &options, || {
-                wgpu.measure(&source, output, &plan, options.wgpu_timings)
+                wgpu.render(&source, output, &plan)
             })?);
         }
 
@@ -425,54 +425,52 @@ fn nvidia_driver_version() -> Option<String> {
 pub struct Wgpu {
     #[cfg(any(windows, target_os = "macos"))]
     renderer: kinejolt_wgpu::Renderer,
+    #[cfg(any(windows, target_os = "macos"))]
+    timings: bool,
 }
 
 impl Wgpu {
     fn new(timings: bool) -> Self {
-        if timings {
-            #[cfg(any(windows, target_os = "macos"))]
-            return Self {
-                renderer: kinejolt_wgpu::Renderer::with_gpu_timestamps(),
-            };
-        }
-        Self::default()
-    }
-
-    fn measure(
-        &self,
-        source: &Frame,
-        target: &mut Frame,
-        plan: &RenderPlan,
-        timings: bool,
-    ) -> Result<Value> {
         #[cfg(any(windows, target_os = "macos"))]
-        if timings {
-            let started = Instant::now();
-            let timings = self
-                .renderer
-                .render_timed(
-                    source.layout,
-                    &source.bytes,
-                    target.layout,
-                    &mut target.bytes,
-                    plan,
-                )
-                .map_err(|error| format!("wgpu: {error}"))?;
-            return Ok(json!({
-                "total_us": elapsed_us(started), "submit_us": timings.submit_us,
-                "wait_us": timings.wait_us, "copy_out_us": timings.copy_out_us,
-                "gpu_draw_us": timings.gpu_draw_us,
-            }));
+        {
+            Self {
+                renderer: if timings {
+                    kinejolt_wgpu::Renderer::with_gpu_timestamps()
+                } else {
+                    kinejolt_wgpu::Renderer::default()
+                },
+                timings,
+            }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = timings;
-        self.render(source, target, plan)
+        {
+            let _ = timings;
+            Self::default()
+        }
     }
 
     pub fn render(&self, source: &Frame, target: &mut Frame, plan: &RenderPlan) -> Result<Value> {
         #[cfg(any(windows, target_os = "macos"))]
         {
             let started = Instant::now();
+            if self.timings {
+                let timings = self
+                    .renderer
+                    .render_timed(
+                        source.layout,
+                        &source.bytes,
+                        target.layout,
+                        &mut target.bytes,
+                        plan,
+                    )
+                    .map_err(|error| format!("wgpu: {error}"))?;
+                return Ok(json!({
+                    "total_us": elapsed_us(started), "submit_us": timings.submit_us,
+                    "wait_us": timings.wait_us, "copy_out_us": timings.copy_out_us,
+                    "gpu_draw_us": timings.gpu_draw_us,
+                }));
+            }
+
             self.renderer
                 .render(
                     source.layout,
