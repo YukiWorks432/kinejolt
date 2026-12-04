@@ -1,5 +1,6 @@
 use crate::{ae, controls};
-use kinejolt_core::{Pixel, Rect, RenderPlan, Settings, SlideSample};
+use kinejolt_core::cpu::{self, Format, Layout, RenderError};
+use kinejolt_core::{Rect, RenderPlan, Settings, SlideSample};
 
 pub(crate) fn classic(
     input: ae::InData,
@@ -242,140 +243,39 @@ fn preview(input: ae::InData) -> [f32; 2] {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
-    Argb8,
-    Argb16,
-    Argb32,
-    Bgra8,
-    Bgra32,
-}
-
-impl Format {
-    fn for_layer(input: ae::InData, layer: &ae::Layer) -> Result<Self, ae::Error> {
-        if input.is_premiere() {
-            return match ae::pf::suites::PixelFormat::new()?.pixel_format(layer)? {
-                ae::pr::PixelFormat::Bgra4444_8u => Ok(Self::Bgra8),
-                ae::pr::PixelFormat::Bgra4444_32f => Ok(Self::Bgra32),
-                ae::pr::PixelFormat::Argb4444_8u => Ok(Self::Argb8),
-                _ => Err(ae::Error::BadCallbackParameter),
-            };
-        }
-        match layer.bit_depth() {
-            8 => Ok(Self::Argb8),
-            16 => Ok(Self::Argb16),
-            32 => Ok(Self::Argb32),
+fn layer_format(input: ae::InData, layer: &ae::Layer) -> Result<Format, ae::Error> {
+    if input.is_premiere() {
+        return match ae::pf::suites::PixelFormat::new()?.pixel_format(layer)? {
+            ae::pr::PixelFormat::Bgra4444_8u => Ok(Format::Bgra8),
+            ae::pr::PixelFormat::Bgra4444_32f => Ok(Format::Bgra32),
+            ae::pr::PixelFormat::Argb4444_8u => Ok(Format::Argb8),
             _ => Err(ae::Error::BadCallbackParameter),
-        }
-    }
-
-    fn bytes_per_pixel(self) -> usize {
-        match self {
-            Self::Argb8 | Self::Bgra8 => 4,
-            Self::Argb16 => 8,
-            Self::Argb32 | Self::Bgra32 => 16,
-        }
-    }
-
-    fn indices(self) -> [usize; 4] {
-        match self {
-            Self::Argb8 | Self::Argb16 | Self::Argb32 => [1, 2, 3, 0],
-            Self::Bgra8 | Self::Bgra32 => [2, 1, 0, 3],
-        }
-    }
-
-    fn straight(self) -> bool {
-        matches!(self, Self::Bgra8 | Self::Bgra32)
-    }
-
-    fn decode(self, bytes: &[u8]) -> Pixel {
-        let mut rgba = self.indices().map(|i| match self {
-            Self::Argb8 | Self::Bgra8 => f32::from(bytes[i]) / 255.0,
-            Self::Argb16 => {
-                f32::from(u16::from_ne_bytes([bytes[i * 2], bytes[i * 2 + 1]])) / 32_768.0
-            }
-            Self::Argb32 | Self::Bgra32 => {
-                f32::from_ne_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
-            }
-        });
-        if self.straight() {
-            let alpha = rgba[3];
-            for channel in &mut rgba[..3] {
-                *channel *= alpha;
-            }
-        }
-        rgba
-    }
-
-    fn encode(self, mut rgba: Pixel, bytes: &mut [u8]) {
-        if self.straight() {
-            let alpha = rgba[3];
-            for channel in &mut rgba[..3] {
-                *channel = if alpha > 0.0 { *channel / alpha } else { 0.0 };
-            }
-        }
-        for (value, i) in rgba.into_iter().zip(self.indices()) {
-            match self {
-                Self::Argb8 | Self::Bgra8 => {
-                    bytes[i] = (value.clamp(0.0, 1.0) * 255.0).round() as u8
-                }
-                Self::Argb16 => bytes[i * 2..i * 2 + 2].copy_from_slice(
-                    &((value.clamp(0.0, 1.0) * 32_768.0).round() as u16).to_ne_bytes(),
-                ),
-                Self::Argb32 | Self::Bgra32 => {
-                    bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes())
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Layout {
-    rect: Rect,
-    stride: usize,
-    upside_down: bool,
-    format: Format,
-}
-
-impl Layout {
-    fn new(input: ae::InData, layer: &ae::Layer) -> Result<Self, ae::Error> {
-        let rect = rectangle(layer)?;
-        let format = Format::for_layer(input, layer)?;
-        let stride = layer.buffer_stride();
-        if stride < layer.width() * format.bytes_per_pixel()
-            || stride.checked_mul(layer.height()).is_none()
-        {
-            return Err(ae::Error::BadCallbackParameter);
-        }
-        // PF_EffectWorld の行順は画素形式と独立し、rowbytes の符号で決まる。
-        Ok(Self {
-            rect,
-            stride,
-            upside_down: layer.row_bytes() < 0,
-            format,
-        })
-    }
-
-    fn row(self, y: i32) -> usize {
-        let y = if self.upside_down {
-            self.rect.bottom - 1 - y
-        } else {
-            y - self.rect.top
         };
-        y as usize * self.stride
     }
+    match layer.bit_depth() {
+        8 => Ok(Format::Argb8),
+        16 => Ok(Format::Argb16),
+        32 => Ok(Format::Argb32),
+        _ => Err(ae::Error::BadCallbackParameter),
+    }
+}
 
-    fn range(self, x: i32, y: i32) -> Option<std::ops::Range<usize>> {
-        if !(self.rect.left..self.rect.right).contains(&x)
-            || !(self.rect.top..self.rect.bottom).contains(&y)
-        {
-            return None;
-        }
-        let size = self.format.bytes_per_pixel();
-        let offset = self.row(y) + (x - self.rect.left) as usize * size;
-        Some(offset..offset + size)
+fn layer_layout(input: ae::InData, layer: &ae::Layer) -> Result<Layout, ae::Error> {
+    let rect = rectangle(layer)?;
+    let format = layer_format(input, layer)?;
+    let stride = layer.buffer_stride();
+    if stride < layer.width() * format.bytes_per_pixel()
+        || stride.checked_mul(layer.height()).is_none()
+    {
+        return Err(ae::Error::BadCallbackParameter);
     }
+    // PF_EffectWorld の行順は画素形式と独立し、rowbytes の符号で決まる。
+    Ok(Layout {
+        rect,
+        stride,
+        upside_down: layer.row_bytes() < 0,
+        format,
+    })
 }
 
 #[cfg(all(windows, feature = "cuda"))]
@@ -388,8 +288,8 @@ fn render_software_cuda(
 ) -> Result<bool, ae::Error> {
     use crate::cuda::{Format as CudaFormat, software};
 
-    let source_layout = Layout::new(input, source)?;
-    let target_layout = Layout::new(input, output)?;
+    let source_layout = layer_layout(input, source)?;
+    let target_layout = layer_layout(input, output)?;
     let layout = |layout: Layout| {
         let format = match layout.format {
             Format::Bgra32 => CudaFormat::PrBgraF32,
@@ -422,7 +322,7 @@ fn render_software_cuda(
                 target_cuda,
                 output.buffer_mut(),
                 plan,
-                &mut timings,
+                cfg!(feature = "benchmark").then_some(&mut timings),
             )
         }
         Err(error) => Err(error),
@@ -592,13 +492,13 @@ fn render_pixels(
     if output.width() == 0 || output.height() == 0 {
         return Ok(());
     }
-    let destination = Layout::new(input, output)?;
+    let destination = layer_layout(input, output)?;
     let output_bytes = output.buffer_mut();
     if source.width() == 0 || source.height() == 0 {
         output_bytes.fill(0);
         return Ok(());
     }
-    let source_layout = Layout::new(input, source)?;
+    let source_layout = layer_layout(input, source)?;
     render_pixels_into(
         input,
         source_layout,
@@ -617,63 +517,19 @@ fn render_pixels_into(
     output_bytes: &mut [u8],
     plan: &RenderPlan,
 ) -> Result<(), ae::Error> {
-    let identity = plan.identity() && source_layout.format == destination.format;
-    let pixel_size = destination.format.bytes_per_pixel();
-    let read = |x, y| {
-        source_layout.range(x, y).map_or([0.0; 4], |range| {
-            source_layout.format.decode(&source_bytes[range])
-        })
-    };
-    let frame = plan.frame();
-    let intermediate = plan
-        .blur_intermediate_bounds(destination.rect)
-        .map(|rect| {
-            let count = (rect.width() as usize)
-                .checked_mul(rect.height() as usize)
-                .ok_or(ae::Error::OutOfMemory)?;
-            let mut pixels = Vec::new();
-            pixels
-                .try_reserve_exact(count)
-                .map_err(|_| ae::Error::OutOfMemory)?;
-            for y in rect.top..rect.bottom {
-                if (y - rect.top) % 32 == 0 {
-                    input.interact().abort()?;
-                }
-                for x in rect.left..rect.right {
-                    pixels.push(frame.blur_intermediate_pixel(x, y, &read));
-                }
-            }
-            Ok::<_, ae::Error>((rect, pixels))
-        })
-        .transpose()?;
-    let intermediate = intermediate
-        .as_ref()
-        .map(|(rect, pixels)| (*rect, pixels.as_slice()));
-    for y in destination.rect.top..destination.rect.bottom {
-        if (y - destination.rect.top) % 32 == 0 {
-            input.interact().abort()?;
-        }
-        let offset = destination.row(y);
-        let row_size = destination.rect.width() as usize * pixel_size;
-        for (index, pixel) in output_bytes[offset..offset + row_size]
-            .chunks_exact_mut(pixel_size)
-            .enumerate()
-        {
-            let x = destination.rect.left + index as i32;
-            if identity {
-                if let Some(range) = source_layout.range(x, y) {
-                    pixel.copy_from_slice(&source_bytes[range]);
-                } else {
-                    pixel.fill(0);
-                }
-            } else {
-                destination
-                    .format
-                    .encode(plan.pixel_with_blur(x, y, read, intermediate), pixel);
-            }
-        }
-    }
-    Ok(())
+    cpu::render(
+        source_layout,
+        source_bytes,
+        destination,
+        output_bytes,
+        plan,
+        || input.interact().abort(),
+    )
+    .map_err(|error| match error {
+        RenderError::InvalidLayout => ae::Error::BadCallbackParameter,
+        RenderError::OutOfMemory => ae::Error::OutOfMemory,
+        RenderError::Interrupted(error) => error,
+    })
 }
 
 #[cfg(all(test, windows, feature = "cuda", feature = "benchmark"))]

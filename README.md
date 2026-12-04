@@ -116,6 +116,21 @@ MACOSX_DEPLOYMENT_TARGET=15.0 python3 scripts/package.py
 
 梱包すると `dist` にプラグインができます。配布用 ZIP も作る場合は、`cargo-about` 0.9.3 を `PATH` に追加し、梱包コマンドに `--release` を付けます。ZIP にはプラグインのライセンスと、依存クレート・Rust 標準ライブラリのライセンス告知が入ります。 [cargo-about のダウンロード](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3)
 
+### ホストなしでフレームを描画・計測する
+
+開発用の `kinejolt-cli` は、Windows と macOS で Adobe アプリや SDK を使わずにビルドして実行できます。Windows で CUDA を使う場合は、上記の NVRTC 環境で `--features cuda` を指定します。
+
+```powershell
+cargo run --locked --release -p kinejolt-cli -- render --input source.png --preset rgb-glitch --fps 24000/1001 --frame 12 --output frame-0012.png
+cargo run --locked --release -p kinejolt-cli --features cuda -- bench --backend both --pattern chart --size 1920x1080 --format bgra32f --preset rgb-glitch --fps 24 --frame 12 --warmup 3 --repeat 20 --report result.json
+```
+
+入力は静止 PNG、または `--pattern chart --size 幅x高さ` で生成した画像です。PNG は色管理を介さずに 8 ビット RGBA に展開します。フレーム番号は 0 始まりで、整数または分数の FPS を指定できます。プリセットと `--set BlurSize=24` のような指定を組み合わせると、固定した素材に対する時間変化を確認できます。`--set` には表示順と独立したパラメーター名（例 `BlurSize`）または保存用数値 ID（同 `1050`）を使います。単位はホストの表示値に準じます。選択肢は 1 始まりです。`--frames` で指定フレームから連続した時刻も調べられます。
+
+`bench` は描画計画の作成を別に計時し、読み込み、PNG 出力、画素照合を描画時間から除外します。CUDA は入力転送、カーネル実行、出力転送に加え、出力が CPU に戻るまでの全体時間を記録します。転送の内訳には行コピー、カーネル区間には中間面の確保と同期が含まれます。JSON には最初の試行、ウォームアップ後の各試行、中央値、95 パーセンタイル、入力バッファの識別値、描画設定を記録します。
+
+`--backend both` は PNG への変換前の BGRA 8 bit または BGRA 32f の全画素を照合します。恒等描画の画素差は 0、8 bit の効果描画は 1 階調、32f の効果描画は絶対差 0.0001 に参照値と比較値の大きい方の絶対値の 0.01% を加えた範囲を許容します。許容範囲を超えたり、CUDA を利用できなかったりした場合は非ゼロで終了します。CLI で得た値は一枚ずつ描画した結果で、ホストの再生時は先読みやホスト側の待ち時間も加わります。
+
 ### Premiere の CPU コールバックを計測する
 
 Windows のビルド環境で `python scripts/package.py --benchmark` を実行すると、CUDA を有効にした Release ビルドを `dist/benchmark/Kinejolt.aex` に作ります。

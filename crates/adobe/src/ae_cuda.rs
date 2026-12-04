@@ -18,12 +18,12 @@ pub(crate) fn setup(
         return;
     }
     // AE が対象コンテキストと CUDA ストリームを所有する。
-    match cuda::Kernel::load(device.contextPV, device.command_queuePV) {
+    match unsafe { cuda::Kernel::load(device.contextPV, device.command_queuePV) } {
         Ok(kernel) => {
             unsafe { (*extra.as_ref().output).gpu_data = Box::into_raw(Box::new(kernel)).cast() };
             output.set_out_flag2(ae::OutFlags2::SupportsGpuRenderF32, true);
         }
-        Err(error) => error.report(),
+        Err(error) => crate::ae::log::warn!("Kinejolt CUDA: {error}"),
     }
 }
 
@@ -49,15 +49,16 @@ pub(crate) fn render(input: ae::InData, extra: &ae::SmartRenderExtra) -> Result<
             let rect = cpu::rectangle(world)?;
             let stride = world.row_bytes() as i64;
             let data = suite.gpu_world_data(input.effect_ref(), world)?;
-            cuda::Image::new(data, stride, rect, cuda::Format::AeBgraF32).map_err(adobe_error)
+            unsafe { cuda::Image::new(data, stride, rect, cuda::Format::AeBgraF32) }
+                .map_err(adobe_error)
         };
         let source = image(source)?;
         let output = image(output)?;
-        kernel.render(source, output, plan).map_err(adobe_error)
+        unsafe { kernel.render(source, output, plan).map_err(adobe_error) }
     })
 }
 
 fn adobe_error(error: cuda::Failure) -> ae::Error {
-    error.report();
+    crate::ae::log::warn!("Kinejolt CUDA: {error}");
     ae::Error::BadCallbackParameter
 }

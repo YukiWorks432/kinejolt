@@ -27,12 +27,12 @@ struct Api {
     download: Download,
 }
 
-// Adobe の global_data に保持し、CPU 描画を処理するときだけ初期化する。
+// 最初の描画で CUDA を初期化し、以降のフレームで再利用する。
 #[derive(Default)]
-pub(crate) struct Renderer(Mutex<RendererState>);
+pub struct Renderer(Mutex<RendererState>);
 
 impl Renderer {
-    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, RendererState>, Failure> {
+    pub fn lock(&self) -> Result<MutexGuard<'_, RendererState>, Failure> {
         self.0
             .lock()
             .map_err(|_| Failure("CUDA software renderer lock", 0))
@@ -40,17 +40,42 @@ impl Renderer {
 }
 
 #[derive(Default)]
-pub(crate) struct RendererState(Option<Result<Software, Failure>>);
+pub struct RendererState(Option<Result<Software, Failure>>);
 
 impl RendererState {
-    pub(crate) fn render(
+    #[cfg(feature = "benchmark")]
+    pub fn device_info(&self) -> Result<(String, i32), Failure> {
+        type Name = unsafe extern "system" fn(*mut i8, i32, i32) -> Status;
+        type Version = unsafe extern "system" fn(*mut i32) -> Status;
+        let device = &self
+            .0
+            .as_ref()
+            .ok_or(Failure("CUDA device is not initialized", 0))?
+            .as_ref()
+            .map_err(|error| *error)?
+            .device;
+        let library = &device.driver._library;
+        let get_name = symbol!(library, "cuDeviceGetName", Name);
+        let get_version = symbol!(library, "cuDriverGetVersion", Version);
+        let mut name = [0_u8; 256];
+        let mut version = 0;
+        check("cuDeviceGetName", unsafe {
+            get_name(name.as_mut_ptr().cast(), name.len() as i32, device.ordinal)
+        })?;
+        check("cuDriverGetVersion", unsafe { get_version(&mut version) })?;
+        let name = std::ffi::CStr::from_bytes_until_nul(&name)
+            .map_err(|_| Failure("CUDA device name", 0))?;
+        Ok((name.to_string_lossy().into_owned(), version))
+    }
+
+    pub fn render(
         &mut self,
         source_layout: HostLayout,
         source: &[u8],
         target_layout: HostLayout,
         target: &mut [u8],
         plan: &RenderPlan,
-        timings: &mut Timings,
+        timings: Option<&mut Timings>,
     ) -> Result<(), Failure> {
         initialize_or_reuse(&mut self.0, Software::new)?.render(
             source_layout,
@@ -93,7 +118,7 @@ fn initialize_or_reuse<T>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct HostLayout {
+pub struct HostLayout {
     pub rect: Rect,
     pub stride: usize,
     pub upside_down: bool,
@@ -106,17 +131,29 @@ impl HostLayout {
     }
 
     fn packed_len(self, bytes: &[u8]) -> Result<usize, Failure> {
-        let height = self.rect.height() as usize;
-        let pitch = self.packed_stride();
-        if self.rect.width() <= 0
-            || self.rect.height() <= 0
-            || self.stride < pitch
+        let error = Failure("CUDA host image layout", 0);
+        let width = self
+            .rect
+            .right
+            .checked_sub(self.rect.left)
+            .filter(|&n| n > 0)
+            .ok_or(error)? as usize;
+        let height = self
+            .rect
+            .bottom
+            .checked_sub(self.rect.top)
+            .filter(|&n| n > 0)
+            .ok_or(error)? as usize;
+        let pitch = width
+            .checked_mul(self.format.bytes_per_pixel() as usize)
+            .ok_or(error)?;
+        if self.stride < pitch
             || self
                 .stride
                 .checked_mul(height)
                 .is_none_or(|size| size > bytes.len())
         {
-            return Err(Failure("CUDA host image layout", 0));
+            return Err(error);
         }
         Ok(pitch * height)
     }
@@ -131,12 +168,12 @@ impl HostLayout {
         } else {
             (address, stride as i64)
         };
-        Image::new(address as Handle, stride, self.rect, self.format)
+        unsafe { Image::new(address as Handle, stride, self.rect, self.format) }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Timings {
+pub struct Timings {
     #[cfg(feature = "benchmark")]
     pub upload_us: u128,
     #[cfg(feature = "benchmark")]
@@ -154,7 +191,7 @@ struct Software {
 impl Software {
     fn new() -> Result<Self, Failure> {
         let device = Device::new()?;
-        let kernel = Kernel::load(device.context as Handle, device.stream as Handle)?;
+        let kernel = unsafe { Kernel::load(device.context as Handle, device.stream as Handle) }?;
         Ok(Self { kernel, device })
     }
 
@@ -165,8 +202,10 @@ impl Software {
         target_layout: HostLayout,
         target: &mut [u8],
         plan: &RenderPlan,
-        _timings: &mut Timings,
+        _timings: Option<&mut Timings>,
     ) -> Result<(), Failure> {
+        #[cfg(feature = "benchmark")]
+        let mut _timings = _timings;
         let source_size = source_layout.packed_len(source)?;
         let target_size = target_layout.packed_len(target)?;
         self.device.reserve(source_size.max(target_size))?;
@@ -177,7 +216,7 @@ impl Software {
         let output = target_layout.image(device.buffers.output)?;
 
         #[cfg(feature = "benchmark")]
-        let started = std::time::Instant::now();
+        let started = _timings.as_ref().map(|_| std::time::Instant::now());
         {
             let staging = unsafe {
                 std::slice::from_raw_parts_mut(device.buffers.staging as *mut u8, source_size)
@@ -202,22 +241,22 @@ impl Software {
             (device.driver.sync)(stream)
         });
         #[cfg(feature = "benchmark")]
-        {
-            _timings.upload_us = started.elapsed().as_micros();
+        if let (Some(started), Some(timings)) = (started, _timings.as_deref_mut()) {
+            timings.upload_us = started.elapsed().as_micros();
         }
         uploaded.and(synchronized)?;
 
         #[cfg(feature = "benchmark")]
-        let started = std::time::Instant::now();
-        let rendered = self.kernel.render(input, output, plan);
+        let started = _timings.as_ref().map(|_| std::time::Instant::now());
+        let rendered = unsafe { self.kernel.render(input, output, plan) };
         #[cfg(feature = "benchmark")]
-        {
-            _timings.kernel_us = started.elapsed().as_micros();
+        if let (Some(started), Some(timings)) = (started, _timings.as_deref_mut()) {
+            timings.kernel_us = started.elapsed().as_micros();
         }
         rendered?;
 
         #[cfg(feature = "benchmark")]
-        let started = std::time::Instant::now();
+        let started = _timings.as_ref().map(|_| std::time::Instant::now());
         let downloaded = check("cuMemcpyDtoHAsync_v2", unsafe {
             (device.api.download)(
                 device.buffers.staging as Handle,
@@ -243,8 +282,8 @@ impl Software {
             );
         }
         #[cfg(feature = "benchmark")]
-        {
-            _timings.download_us = started.elapsed().as_micros();
+        if let (Some(started), Some(timings)) = (started, _timings) {
+            timings.download_us = started.elapsed().as_micros();
         }
         completed
     }

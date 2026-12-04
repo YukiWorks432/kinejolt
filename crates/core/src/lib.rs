@@ -1,4 +1,6 @@
+pub mod cpu;
 mod motion;
+pub mod parameters;
 mod render;
 
 pub use motion::{

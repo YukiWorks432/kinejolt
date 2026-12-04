@@ -1,4 +1,4 @@
-use crate::ae;
+#![cfg(all(windows, feature = "driver"))]
 use kinejolt_core::{FramePlan, Rect, RenderPlan, Shutter, Transform};
 use std::ffi::{CStr, c_void};
 use std::ptr::{null, null_mut};
@@ -40,7 +40,7 @@ macro_rules! symbol {
         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(pointer) }
     }};
 }
-pub(crate) mod software;
+pub mod software;
 
 struct Library(usize);
 
@@ -124,11 +124,11 @@ impl Drop for DeviceBuffer<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Failure(&'static str, Status);
+pub struct Failure(&'static str, Status);
 
-impl Failure {
-    pub(crate) fn report(&self) {
-        ae::log::warn!("Kinejolt CUDA: {} ({})", self.0, self.1);
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.0, self.1)
     }
 }
 
@@ -142,7 +142,7 @@ fn check(name: &'static str, status: Status) -> Result<(), Failure> {
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Format {
+pub enum Format {
     AeBgraF32 = 0,
     PrBgraF32 = 1,
     PrBgraF16 = 2,
@@ -161,7 +161,7 @@ impl Format {
 }
 
 #[repr(C)]
-pub(crate) struct Image {
+pub struct Image {
     address: u64,
     stride: i64,
     rect: Rect,
@@ -181,7 +181,9 @@ const _: () = assert!(std::mem::size_of::<Transform>() == 28);
 const _: () = assert!(std::mem::size_of::<ShutterTransforms>() == 900);
 
 impl Image {
-    pub(crate) fn new(
+    /// # Safety
+    /// バッファは指定の座標・行幅・画素形式を含む CUDA メモリで、描画完了まで有効であること。
+    pub unsafe fn new(
         address: Handle,
         stride: i64,
         rect: Rect,
@@ -205,7 +207,7 @@ impl Image {
     }
 }
 
-pub(crate) struct Kernel {
+pub struct Kernel {
     driver: Driver,
     context: usize,
     stream: usize,
@@ -215,7 +217,9 @@ pub(crate) struct Kernel {
 }
 
 impl Kernel {
-    pub(crate) fn load(context: Handle, stream: Handle) -> Result<Self, Failure> {
+    /// # Safety
+    /// コンテキストとストリームは有効で、Kernel の破棄まで使用可能であること。
+    pub unsafe fn load(context: Handle, stream: Handle) -> Result<Self, Failure> {
         let driver = Driver::open()?;
         let current = driver.enter(context)?;
         let ptx = include_bytes!(concat!(env!("OUT_DIR"), "/kinejolt.ptx"));
@@ -246,7 +250,9 @@ impl Kernel {
         })
     }
 
-    pub(crate) fn render(
+    /// # Safety
+    /// 入出力はこのコンテキストの有効な領域で、CUDA 実行中のアクセスは排他すること。
+    pub unsafe fn render(
         &self,
         mut input: Image,
         mut output: Image,
@@ -255,6 +261,9 @@ impl Kernel {
         let _current = self.driver.enter(self.context as Handle)?;
         let mut frame = plan.frame();
         let transforms = plan.transforms();
+        if transforms.len() > Shutter::MAX_SAMPLES as usize {
+            return Err(Failure("CUDA shutter sample count", 0));
+        }
         let mut shutter = ShutterTransforms {
             count: transforms.len() as u32,
             transforms: [Transform::default(); Shutter::MAX_SAMPLES as usize],

@@ -7,7 +7,7 @@ mod benchmark;
 mod controls;
 mod cpu;
 #[cfg(all(windows, feature = "cuda"))]
-mod cuda;
+use kinejolt_cuda as cuda;
 mod locale;
 #[cfg(all(windows, feature = "cuda"))]
 mod pr_cuda;
