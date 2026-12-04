@@ -143,6 +143,17 @@ cargo run --locked --release -p kinejolt-cli --features cuda -- bench --backend 
 
 `--backend wgpu` は wgpu のみ、`--backend cpu-wgpu` は CPU と wgpu の比較を行います。`render --backend wgpu` は一枚を PNG に出力します。wgpu の時間は CPU メモリからの入力転送、実行、読み戻しと出力コピーを含みます。CLI が GPU を指定した場合は、その経路のエラーを終了コードに反映します。
 
+`bench` に `--wgpu-timings` を追加すると、wgpu の初回と各試行の JSON に次の項目が入ります。単位はマイクロ秒です。フラグを付けない場合の wgpu の試行は従来どおり `total_us` を記録します。
+
+| 項目 | 測る範囲 |
+| --- | --- |
+| `submit_us` | 入力を転送用メモリへコピーし、コマンドを記録して GPU キューへ投入するまでの CPU 経過時間 |
+| `wait_us` | キュー投入後に、描画と読み戻しが完了し、CPU から読める状態になるまでの待ち時間 |
+| `copy_out_us` | 読み戻しバッファの画素を出力へコピーし、マップを解除するまでの CPU 経過時間 |
+| `gpu_draw_us` | 最初の描画パス開始から最後の描画パス終了までの GPU 時間。入力転送と読み戻しは範囲外で、タイムスタンプを取得できない場合は `null` |
+
+`total_us` は初回の初期化なども含めた全体時間です。GPU 描画時間は CPU 側の待ち時間と重なるため、両者を合算して全体時間を求めることはできません。計時そのものの負担を調べるときは、同じ入力でフラグの有無を比較します。
+
 ### Adobe ホストの描画経路を調べる
 
 Windows で `python scripts/package.py --benchmark` を実行すると、計測版を `dist/benchmark/Kinejolt.aex` に作ります。計測版の描画結果と失敗理由は `%TEMP%/Kinejolt-benchmark-*.tsv` の `native_cuda`、`wgpu_render`、`cpu_render` で確認できます。

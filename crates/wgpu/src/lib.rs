@@ -9,13 +9,24 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wgpu::{Buffer, BufferUsages, Device, ErrorFilter};
 
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Default)]
-pub struct Renderer(Mutex<Option<Result<Context>>>);
+pub struct Renderer {
+    state: Mutex<Option<Result<Context>>>,
+    gpu_timestamps: bool,
+}
+
+#[derive(Default)]
+pub struct Timings {
+    pub submit_us: u128,
+    pub wait_us: u128,
+    pub copy_out_us: u128,
+    pub gpu_draw_us: Option<f64>,
+}
 
 enum InitError {
     Unavailable(String),
@@ -23,6 +34,13 @@ enum InitError {
 }
 
 impl Renderer {
+    pub fn with_gpu_timestamps() -> Self {
+        Self {
+            gpu_timestamps: true,
+            ..Self::default()
+        }
+    }
+
     pub fn render(
         &self,
         source_layout: Layout,
@@ -31,7 +49,39 @@ impl Renderer {
         target: &mut [u8],
         plan: &RenderPlan,
     ) -> Result<()> {
-        let mut state = self.0.lock().map_err(|error| error.to_string())?;
+        self.render_inner(source_layout, source, target_layout, target, plan, None)
+    }
+
+    pub fn render_timed(
+        &self,
+        source_layout: Layout,
+        source: &[u8],
+        target_layout: Layout,
+        target: &mut [u8],
+        plan: &RenderPlan,
+    ) -> Result<Timings> {
+        let mut timings = Timings::default();
+        self.render_inner(
+            source_layout,
+            source,
+            target_layout,
+            target,
+            plan,
+            Some(&mut timings),
+        )?;
+        Ok(timings)
+    }
+
+    fn render_inner(
+        &self,
+        source_layout: Layout,
+        source: &[u8],
+        target_layout: Layout,
+        target: &mut [u8],
+        plan: &RenderPlan,
+        timings: Option<&mut Timings>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
         if state
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -40,7 +90,7 @@ impl Renderer {
             *state = None;
         }
         if state.is_none() {
-            *state = Some(match Context::new() {
+            *state = Some(match Context::new(self.gpu_timestamps) {
                 Ok(context) => Ok(context),
                 // GPU がない環境ではフレームごとの探索を避ける。
                 Err(InitError::Unavailable(error)) => Err(error),
@@ -52,11 +102,11 @@ impl Renderer {
             .unwrap()
             .as_mut()
             .map_err(|error| error.clone())?
-            .render(source_layout, source, target_layout, target, plan)
+            .render(source_layout, source, target_layout, target, plan, timings)
     }
 
     pub fn adapter(&self) -> Option<wgpu::AdapterInfo> {
-        let state = self.0.lock().ok()?;
+        let state = self.state.lock().ok()?;
         Some(state.as_ref()?.as_ref().ok()?.adapter.clone())
     }
 }
@@ -72,10 +122,11 @@ struct Context {
     render: [Option<wgpu::ComputePipeline>; 2],
     lost: Arc<AtomicBool>,
     buffers: Option<Buffers>,
+    gpu_timer: Option<GpuTimer>,
 }
 
 impl Context {
-    fn new() -> std::result::Result<Self, InitError> {
+    fn new(gpu_timestamps: bool) -> std::result::Result<Self, InitError> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = if cfg!(windows) {
             wgpu::Backends::VULKAN
@@ -101,8 +152,14 @@ impl Context {
             ));
         }
         let limits = adapter.limits();
+        let required_features = if gpu_timestamps {
+            adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = block(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Kinejolt"),
+            required_features,
             required_limits: wgpu::Limits {
                 max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
                 max_buffer_size: limits.max_buffer_size,
@@ -115,7 +172,7 @@ impl Context {
         let callback = lost.clone();
         device.set_device_lost_callback(move |_, _| callback.store(true, Ordering::Release));
 
-        let (layout, pipeline_layout, shader) = scoped(&device, || {
+        let (layout, pipeline_layout, shader, gpu_timer) = scoped(&device, || {
             let entries = [true, false, false, true].map(|read_only| wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only },
                 has_dynamic_offset: false,
@@ -140,7 +197,10 @@ impl Context {
                 label: Some("Kinejolt"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("render.wgsl").into()),
             });
-            Ok((layout, shared, shader))
+            let gpu_timer = required_features
+                .contains(wgpu::Features::TIMESTAMP_QUERY)
+                .then(|| GpuTimer::new(&device));
+            Ok((layout, shared, shader, gpu_timer))
         })
         .map_err(InitError::Retry)?;
         Ok(Self {
@@ -154,6 +214,7 @@ impl Context {
             render: [None, None],
             lost,
             buffers: None,
+            gpu_timer,
         })
     }
 
@@ -164,6 +225,7 @@ impl Context {
         target_layout: Layout,
         target: &mut [u8],
         plan: &RenderPlan,
+        mut timings: Option<&mut Timings>,
     ) -> Result<()> {
         let (source_pitch, source_size) = image_size(source_layout, source.len())?;
         let (target_pitch, target_size) = image_size(target_layout, target.len())?;
@@ -208,73 +270,112 @@ impl Context {
             })?);
         }
 
-        let result =
-            scoped(device, || {
-                if self.buffers.as_ref().is_none_or(|buffers| {
-                    buffers.sizes.iter().zip(sizes).any(|(&old, new)| old < new)
-                }) {
-                    self.buffers = Some(Buffers::new(device, &self.layout, sizes, args.len() * 4));
-                }
-                let buffers = self.buffers.as_ref().unwrap();
-                if !source_layout.upside_down && source_pitch == source_layout.stride {
-                    self.queue
-                        .write_buffer(&buffers.source, 0, &source[..source_size]);
-                } else {
-                    let mut packed = self
-                        .queue
-                        .write_buffer_with(
-                            &buffers.source,
-                            0,
-                            wgpu::BufferSize::new(source_size as u64).unwrap(),
-                        )
-                        .ok_or("wgpu の入力転送用領域を確保できません")?;
-                    for i in 0..source_layout.rect.height() as usize {
-                        let offset = source_layout.row(source_layout.rect.top + i as i32);
-                        let start = i * source_pitch;
-                        packed
-                            .slice(start..start + source_pitch)
-                            .copy_from_slice(&source[offset..offset + source_pitch]);
-                    }
-                }
+        let gpu_timer = self.gpu_timer.as_ref().filter(|_| {
+            timings.is_some()
+                && (target_size as u64)
+                    <= limits.max_buffer_size.saturating_sub(GpuTimer::SIZE as u64)
+        });
+        let readback_size = target_size + gpu_timer.map_or(0, |_| GpuTimer::SIZE);
+        let submit_started = timings.is_some().then(Instant::now);
+        let result = scoped(device, || {
+            if self.buffers.as_ref().is_none_or(|buffers| {
+                buffers.sizes.iter().zip(sizes).any(|(&old, new)| old < new)
+                    || buffers.readback.size() < readback_size as u64
+            }) {
+                self.buffers = Some(Buffers::new(
+                    device,
+                    &self.layout,
+                    sizes,
+                    readback_size,
+                    args.len() * 4,
+                ));
+            }
+            let buffers = self.buffers.as_ref().unwrap();
+            if !source_layout.upside_down && source_pitch == source_layout.stride {
                 self.queue
-                    .write_buffer(&buffers.parameters, 0, bytemuck::cast_slice(&args));
-
-                let mut encoder = device.create_command_encoder(&Default::default());
-                if let Some(rect) = intermediate {
-                    dispatch(
-                        &mut encoder,
-                        self.blur.as_ref().unwrap(),
-                        &buffers.group,
-                        rect,
-                    );
+                    .write_buffer(&buffers.source, 0, &source[..source_size]);
+            } else {
+                let mut packed = self
+                    .queue
+                    .write_buffer_with(
+                        &buffers.source,
+                        0,
+                        wgpu::BufferSize::new(source_size as u64).unwrap(),
+                    )
+                    .ok_or("wgpu の入力転送用領域を確保できません")?;
+                for i in 0..source_layout.rect.height() as usize {
+                    let offset = source_layout.row(source_layout.rect.top + i as i32);
+                    let start = i * source_pitch;
+                    packed
+                        .slice(start..start + source_pitch)
+                        .copy_from_slice(&source[offset..offset + source_pitch]);
                 }
+            }
+            self.queue
+                .write_buffer(&buffers.parameters, 0, bytemuck::cast_slice(&args));
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            if let Some(rect) = intermediate {
                 dispatch(
                     &mut encoder,
-                    render.as_ref().unwrap(),
+                    self.blur.as_ref().unwrap(),
                     &buffers.group,
-                    target_layout.rect,
+                    rect,
+                    gpu_timer.map(|timer| timer.timestamps(Some(0), None)),
                 );
+            }
+            dispatch(
+                &mut encoder,
+                render.as_ref().unwrap(),
+                &buffers.group,
+                target_layout.rect,
+                gpu_timer
+                    .map(|timer| timer.timestamps(intermediate.is_none().then_some(0), Some(1))),
+            );
+            encoder.copy_buffer_to_buffer(
+                &buffers.output,
+                0,
+                &buffers.readback,
+                0,
+                target_size as u64,
+            );
+            if let Some(timer) = gpu_timer {
+                // 画素の直後に計時値を格納し、同じマップで読み戻す。
+                encoder.resolve_query_set(&timer.queries, 0..2, &timer.resolved, 0);
                 encoder.copy_buffer_to_buffer(
-                    &buffers.output,
+                    &timer.resolved,
                     0,
                     &buffers.readback,
-                    0,
                     target_size as u64,
+                    GpuTimer::SIZE as u64,
                 );
-                let submission = self.queue.submit([encoder.finish()]);
-                let slice = buffers.readback.slice(..target_size as u64);
-                let (tx, rx) = mpsc::sync_channel(1);
-                slice.map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
+            }
+            let submission = self.queue.submit([encoder.finish()]);
+            let wait_started = timings
+                .as_deref_mut()
+                .zip(submit_started)
+                .map(|(timing, start)| {
+                    let now = Instant::now();
+                    timing.submit_us = now.duration_since(start).as_micros();
+                    now
                 });
-                device
-                    .poll(wgpu::PollType::Wait {
-                        submission_index: Some(submission),
-                        timeout: Some(Duration::from_secs(10)),
-                    })
-                    .map_err(error_text)?;
-                rx.try_recv().map_err(error_text)?.map_err(error_text)
+            let slice = buffers.readback.slice(..readback_size as u64);
+            let (tx, rx) = mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
             });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(10)),
+                })
+                .map_err(error_text)?;
+            rx.try_recv().map_err(error_text)?.map_err(error_text)?;
+            if let Some((timing, start)) = timings.as_deref_mut().zip(wait_started) {
+                timing.wait_us = start.elapsed().as_micros();
+            }
+            Ok(())
+        });
 
         if result.is_err() || self.lost.load(Ordering::Acquire) {
             self.buffers = None;
@@ -282,18 +383,69 @@ impl Context {
             return Err("wgpu デバイスとの接続が失われました".into());
         }
         let buffers = self.buffers.as_ref().unwrap();
+        let copy_started = timings.is_some().then(Instant::now);
         let copied = buffers
             .readback
-            .slice(..target_size as u64)
+            .slice(..readback_size as u64)
             .get_mapped_range()
             .map(|mapped| {
-                for (i, row) in mapped.chunks_exact(target_pitch).enumerate() {
+                let (pixels, timestamps) = mapped.split_at(target_size);
+                for (i, row) in pixels.chunks_exact(target_pitch).enumerate() {
                     let offset = target_layout.row(target_layout.rect.top + i as i32);
                     target[offset..offset + target_pitch].copy_from_slice(row);
                 }
+                if let Some(timing) = timings.as_deref_mut() {
+                    timing.gpu_draw_us = gpu_timer.and_then(|_| {
+                        let first = u64::from_le_bytes(timestamps[..8].try_into().unwrap());
+                        let last = u64::from_le_bytes(timestamps[8..].try_into().unwrap());
+                        last.checked_sub(first).map(|ticks| {
+                            ticks as f64 * f64::from(self.queue.get_timestamp_period()) / 1000.0
+                        })
+                    });
+                }
             });
         buffers.readback.unmap();
+        if let Some((timing, start)) = timings.zip(copy_started) {
+            timing.copy_out_us = start.elapsed().as_micros();
+        }
         copied.map_err(error_text)
+    }
+}
+
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    resolved: Buffer,
+}
+
+impl GpuTimer {
+    const SIZE: usize = size_of::<[u64; 2]>();
+
+    fn new(device: &Device) -> Self {
+        Self {
+            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolved: device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: Self::SIZE as u64,
+                usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+        }
+    }
+
+    fn timestamps(
+        &self,
+        start: Option<u32>,
+        end: Option<u32>,
+    ) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: start,
+            end_of_pass_write_index: end,
+        }
     }
 }
 
@@ -311,6 +463,7 @@ impl Buffers {
         device: &Device,
         layout: &wgpu::BindGroupLayout,
         sizes: [usize; 3],
+        readback_size: usize,
         parameter_size: usize,
     ) -> Self {
         let buffer = |size: usize, usage| {
@@ -324,7 +477,10 @@ impl Buffers {
         let source = buffer(sizes[0], BufferUsages::STORAGE | BufferUsages::COPY_DST);
         let output = buffer(sizes[1], BufferUsages::STORAGE | BufferUsages::COPY_SRC);
         let blur = buffer(sizes[2], BufferUsages::STORAGE);
-        let readback = buffer(sizes[1], BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+        let readback = buffer(
+            readback_size,
+            BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        );
         let parameters = buffer(
             parameter_size,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -375,8 +531,12 @@ fn dispatch(
     pipeline: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,
     rect: Rect,
+    timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
 ) {
-    let mut pass = encoder.begin_compute_pass(&Default::default());
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: None,
+        timestamp_writes,
+    });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(
