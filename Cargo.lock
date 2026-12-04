@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "kinejolt-adobe"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "after-effects",
  "kinejolt-core",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "kinejolt-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "kinejolt-core",
@@ -638,11 +638,11 @@ dependencies = [
 
 [[package]]
 name = "kinejolt-core"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "kinejolt-cuda"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "kinejolt-core",
  "windows-sys",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "kinejolt-wgpu"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "kinejolt-core",
