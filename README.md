@@ -149,6 +149,8 @@ Windows で `python scripts/package.py --benchmark` を実行すると、計測�
 
 ### 新しいバージョンの配布
 
+タグ名の版番号は `Cargo.toml` の `workspace.package.version` に合わせます。CI は両者を照合し、一致しない場合は梱包前に停止します。
+
 配布する `main` のコミットに `v0.1.0` のような `vX.Y.Z` 形式のタグを付けて GitHub にプッシュすると、CI がタグのコミットをビルドし、両 OS の ZIP を下書き Release に添付します。CI の成功と Assets の2件を確認し、GitHub Releases で下書きを公開します。
 
 ## ライセンス
