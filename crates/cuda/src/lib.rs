@@ -212,7 +212,7 @@ pub struct Kernel {
     context: usize,
     stream: usize,
     module: usize,
-    function: usize,
+    render: [usize; 2],
     blur_first: usize,
 }
 
@@ -234,9 +234,13 @@ impl Kernel {
             })?;
             Ok::<_, Failure>(function as usize)
         };
-        let functions = get(c"kinejolt_render")
-            .and_then(|render| get(c"kinejolt_blur_first").map(|blur| (render, blur)));
-        let (function, blur_first) = functions.inspect_err(|_| {
+        let functions = (|| {
+            Ok((
+                [get(c"kinejolt_render_unblurred")?, get(c"kinejolt_render")?],
+                get(c"kinejolt_blur_first")?,
+            ))
+        })();
+        let (render, blur_first) = functions.inspect_err(|_| {
             unsafe { (driver.unload)(module) };
         })?;
         drop(current);
@@ -245,7 +249,7 @@ impl Kernel {
             context: context as usize,
             stream: stream as usize,
             module: module as usize,
-            function,
+            render,
             blur_first,
         })
     }
@@ -307,8 +311,9 @@ impl Kernel {
                 )?;
             }
             let mut identity = u32::from(plan.identity());
+            let has_blur = frame.blur != [0.0; 4];
             self.launch(
-                self.function,
+                self.render[usize::from(has_blur)],
                 output.rect,
                 &mut [
                     (&raw mut input).cast(),
