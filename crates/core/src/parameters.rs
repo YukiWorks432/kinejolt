@@ -1,7 +1,7 @@
 use crate::{
-    Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, Mode, Motion, Operator,
-    Rect, RenderPlan, Rotation, Scale, Settings, Shutter, Slide as Translation, SlideDistance,
-    SlideSample, SpatialRgb, TransformSample,
+    BeatTiming, Blur as BlurShape, Edge, Exposure as ExposureGain, ExposureDirection, Mode, Motion,
+    Operator, Rect, RenderPlan, Rotation, Scale, Settings, Shutter, Slide as Translation,
+    SlideDistance, SlideSample, SpatialRgb, TransformSample, frequency_from_bpm,
 };
 
 #[repr(i32)]
@@ -106,6 +106,12 @@ pub enum Id {
     ShutterSamples = 1103,
     MotionBlurReset = 1104,
     MotionBlurEnd = 1105,
+    SpeedUnit = 1106,
+    Tempo = 1107,
+    BeatInterval = 1108,
+    BeatOrigin = 1109,
+    SetBeatOrigin = 1110,
+    SharedEventStart = 1111,
 }
 use Id::*;
 
@@ -117,7 +123,7 @@ pub enum Kind {
     Integer(f64, f64, f64),
     GroupStart { collapsed: bool },
     GroupEnd,
-    Reset,
+    Button,
     Graph,
 }
 
@@ -125,6 +131,9 @@ pub enum Kind {
 pub enum Show {
     Always,
     Animated,
+    Hertz,
+    Beats,
+    BeatEvents,
     Wiggle,
     Events,
     Impulses,
@@ -150,6 +159,8 @@ impl Spec {
             Amount | SlideAmount | RotateAmount | ZoomAmount | RgbAmount | BlurAmount
             | EvAmount => (0.0, 200.0),
             Frequency => (0.05, 60.0),
+            Tempo => (20.0, 400.0),
+            BeatOrigin => (-86_400.0, 86_400.0),
             Octaves => (0.0, 4.0),
             Duration => (1.0, 100.0),
             SlideRate | RotateRate | ZoomRate | RgbRate | BlurRate | EvRate => (0.01, 32.0),
@@ -178,10 +189,10 @@ impl Spec {
 
     // グループをリセットしたときは時間変調を止め、効果ごとの値は維持する。
     pub fn reset_value(self) -> f64 {
-        if self.id == Mode {
-            5.0
-        } else {
-            self.kind.limits().2
+        match self.id {
+            Mode => 5.0,
+            BeatInterval => 6.0,
+            _ => self.kind.limits().2,
         }
     }
 
@@ -219,12 +230,40 @@ impl Spec {
             id,
             en: "Reset",
             ja: "リセット",
-            kind: Kind::Reset,
+            kind: Kind::Button,
             show: Always,
         }
     }
 }
 
+const BPM_UNIT: f64 = 2.0;
+const BEAT_INTERVALS: [(u8, u8); 10] = [
+    (1, 8),
+    (1, 4),
+    (1, 3),
+    (1, 2),
+    (2, 3),
+    (1, 1),
+    (3, 2),
+    (2, 1),
+    (3, 1),
+    (4, 1),
+];
+const BEAT_INTERVAL_EN: [&str; 10] = [
+    "1/8 beat",
+    "1/4 beat",
+    "1/3 beat",
+    "1/2 beat",
+    "2/3 beat",
+    "1 beat",
+    "1.5 beats",
+    "2 beats",
+    "3 beats",
+    "4 beats",
+];
+const BEAT_INTERVAL_JA: [&str; 10] = [
+    "1/8 拍", "1/4 拍", "1/3 拍", "1/2 拍", "2/3 拍", "1 拍", "1.5 拍", "2 拍", "3 拍", "4 拍",
+];
 const MODE_EN: [&str; 5] = ["Wiggle", "Burst", "Hold", "Spike", "Static"];
 const MODE_JA: [&str; 5] = ["ウィグル", "バースト", "保持", "スパイク", "静止"];
 const EDGE_EN: [&str; 4] = ["Unfold", "Repeat", "Clamp", "Transparent"];
@@ -279,11 +318,56 @@ pub const SPECS: &[Spec] = &[
         show: Always,
     },
     Spec {
+        id: SpeedUnit,
+        en: "Speed Unit",
+        ja: "速度指定",
+        kind: Kind::Menu(&["Hz", "BPM / Beats"], &["Hz", "BPM・拍"]),
+        show: Animated,
+    },
+    Spec {
         id: Frequency,
         en: "Speed (Hz)",
         ja: "速度 (Hz)",
         kind: Kind::Number(0.5, 8.0, 3.0, 2),
-        show: Animated,
+        show: Show::Hertz,
+    },
+    Spec {
+        id: Tempo,
+        en: "BPM",
+        ja: "BPM",
+        kind: Kind::Number(40.0, 240.0, 120.0, 2),
+        show: Show::Beats,
+    },
+    Spec {
+        id: BeatInterval,
+        en: "Beat Interval",
+        ja: "拍間隔",
+        kind: Kind::Menu(&BEAT_INTERVAL_EN, &BEAT_INTERVAL_JA),
+        show: Show::Beats,
+    },
+    Spec {
+        id: BeatOrigin,
+        en: "Beat Origin (s)",
+        ja: "基準拍 (秒)",
+        kind: Kind::Number(-2.0, 2.0, 0.0, 3),
+        show: Show::Beats,
+    },
+    Spec {
+        id: SetBeatOrigin,
+        en: "Set Beat Origin Here",
+        ja: "ここを基準拍に",
+        kind: Kind::Button,
+        show: Show::Beats,
+    },
+    Spec {
+        id: SharedEventStart,
+        en: "Shared Event Start",
+        ja: "共通イベントの開始",
+        kind: Kind::Menu(
+            &["On Beat", "Random Delay"],
+            &["拍に合わせる", "ばらつきあり"],
+        ),
+        show: Show::BeatEvents,
     },
     Spec {
         id: Duration,
@@ -784,7 +868,9 @@ impl Kind {
             Kind::Number(min, max, default, _)
             | Kind::Percent(min, max, default, _)
             | Kind::Integer(min, max, default) => (min, max, default),
-            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => (0.0, 0.0, 0.0),
+            Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Button | Kind::Graph => {
+                (0.0, 0.0, 0.0)
+            }
         }
     }
 }
@@ -971,10 +1057,25 @@ fn motion<E>(v: &impl Fn(Id) -> Result<f64, E>, amount: f32) -> Result<Motion, E
         0 => v(LegacyOctaves)? as u32,
         value => value,
     };
+    let (frequency, beat) = if v(SpeedUnit)? == BPM_UNIT {
+        let index = v(BeatInterval)? as usize - 1;
+        let (numerator, denominator) = BEAT_INTERVALS[index];
+        (
+            frequency_from_bpm(v(Tempo)?, numerator, denominator),
+            Some(BeatTiming {
+                origin_seconds: v(BeatOrigin)?,
+                on_beat: v(SharedEventStart)? == 1.0,
+            }),
+        )
+    } else {
+        // 既存の Hz プロジェクトと同じ精度で位相を求める。
+        (f64::from(v(Frequency)? as f32), None)
+    };
     Ok(Motion {
         mode: mode(v(Mode)? as i32),
         amount,
-        frequency: v(Frequency)? as f32,
+        frequency,
+        beat,
         duration: percent(Duration)?,
         probability: percent(Probability)?,
         attack: percent(Attack)?,
@@ -1033,6 +1134,7 @@ fn mode(value: i32) -> Mode {
 
 pub fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E> {
     let time_mode = || v(Mode).map(|value| mode(value as i32));
+    let events = || time_mode().map(|mode| matches!(mode, Mode::Burst | Mode::Hold | Mode::Spike));
     Ok(match show {
         Always => true,
         Never => false,
@@ -1040,8 +1142,11 @@ pub fn shown<E>(show: Show, v: impl Fn(Id) -> Result<f64, E>) -> Result<bool, E>
         SlidePixels => v(SlideUnit)? != PERCENT_SLIDE_UNIT,
         SlidePercent => v(SlideUnit)? == PERCENT_SLIDE_UNIT,
         Animated => time_mode()? != Mode::Static,
+        Show::Hertz => time_mode()? != Mode::Static && v(SpeedUnit)? != BPM_UNIT,
+        Show::Beats => time_mode()? != Mode::Static && v(SpeedUnit)? == BPM_UNIT,
+        Show::BeatEvents => events()? && v(SpeedUnit)? == BPM_UNIT,
         Wiggle => time_mode()? == Mode::Wiggle,
-        Events => matches!(time_mode()?, Mode::Burst | Mode::Hold | Mode::Spike),
+        Events => events()?,
         Impulses => matches!(time_mode()?, Mode::Burst | Mode::Spike),
     })
 }
