@@ -261,8 +261,10 @@ __device__ static Pixel blur_second(const Image& image, const Image& intermediat
     return raster_weight == 1.0f ? raster : blend_pixels(direct(), raster, raster_weight);
 }
 
+template <bool HasBlur>
 __device__ static Pixel filtered(const Image& image, const Image& intermediate,
     const FramePlan& plan, float x, float y) {
+    if constexpr (!HasBlur) return seam(image, plan, x, y);
     float across = fmaxf(fabsf(plan.blur[0]), fabsf(plan.blur[1]));
     float cross = fmaxf(fabsf(plan.blur[2]), fabsf(plan.blur[3]));
     float extent = fmaxf(hypotf(plan.blur[0], plan.blur[1]), hypotf(plan.blur[2], plan.blur[3]));
@@ -293,13 +295,15 @@ __device__ static Pixel filtered(const Image& image, const Image& intermediate,
         : blend_pixels(sample, blur_second(image, intermediate, plan, x, y), blend);
 }
 
-extern "C" __global__ void kinejolt_blur_first(Image input, Image intermediate, FramePlan plan) {
+extern "C" __global__ void kinejolt_blur_first(Image input, Image intermediate,
+    const __grid_constant__ FramePlan plan) {
     int x = intermediate.rect.left + (int)(blockIdx.x * blockDim.x + threadIdx.x);
     int y = intermediate.rect.top + (int)(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= intermediate.rect.right || y >= intermediate.rect.bottom) return;
     write_pixel(intermediate, x, y, blur_first(input, plan, x + 0.5f, y + 0.5f), false);
 }
 
+template <bool HasBlur>
 __device__ static Pixel shade(const Image& input, const Image& intermediate, const FramePlan& plan,
     int x, int y, const float* slide, const float* inverse_rotation, const float* transform_offset,
     bool separated) {
@@ -312,19 +316,20 @@ __device__ static Pixel shade(const Image& input, const Image& intermediate, con
         for (int i = 0; i < 3; ++i) {
             float cx = plan.rgb_center[0] + (px - plan.rgb_center[0] - plan.rgb_offset_x[i]) * plan.rgb_inverse_scale[i];
             float cy = plan.rgb_center[1] + (py - plan.rgb_center[1] - plan.rgb_offset_y[i]) * plan.rgb_inverse_scale[i];
-            Pixel sample = filtered(input, intermediate, plan, cx, cy);
+            Pixel sample = filtered<HasBlur>(input, intermediate, plan, cx, cy);
             color.channels[i] = sample.channels[i];
             color.channels[3] = fmaxf(color.channels[3], sample.channels[3]);
         }
     } else {
-        color = filtered(input, intermediate, plan, px, py);
+        color = filtered<HasBlur>(input, intermediate, plan, px, py);
     }
     for (int i = 0; i < 3; ++i) color.channels[i] *= plan.exposure;
     return color;
 }
 
-extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan plan,
-    unsigned int identity, Image intermediate, const __grid_constant__ ShutterTransforms shutter) {
+template <bool HasBlur>
+__device__ static void render_frame(const Image& input, const Image& output, const FramePlan& plan,
+    unsigned int identity, const Image& intermediate, const ShutterTransforms& shutter) {
     int x = output.rect.left + (int)(blockIdx.x * blockDim.x + threadIdx.x);
     int y = output.rect.top + (int)(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= output.rect.right || y >= output.rect.bottom) return;
@@ -339,16 +344,26 @@ extern "C" __global__ void kinejolt_render(Image input, Image output, FramePlan 
     }
     Pixel color = {};
     if (shutter.count == 0) {
-        color = shade(input, intermediate, plan, x, y, plan.slide, plan.inverse_rotation,
+        color = shade<HasBlur>(input, intermediate, plan, x, y, plan.slide, plan.inverse_rotation,
             plan.transform_offset, separated);
     } else {
         for (unsigned int i = 0; i < shutter.count; ++i) {
             const Transform& transform = shutter.transforms[i];
-            Pixel sample = shade(input, intermediate, plan, x, y, transform.slide,
+            Pixel sample = shade<HasBlur>(input, intermediate, plan, x, y, transform.slide,
                 transform.inverse_rotation, transform.transform_offset, separated);
             for (int ch = 0; ch < 4; ++ch) color.channels[ch] += sample.channels[ch];
         }
         for (int ch = 0; ch < 4; ++ch) color.channels[ch] /= (float)shutter.count;
     }
     write_pixel(output, x, y, color, true);
+}
+
+extern "C" __global__ void kinejolt_render(Image input, Image output, const __grid_constant__ FramePlan plan,
+    unsigned int identity, Image intermediate, const __grid_constant__ ShutterTransforms shutter) {
+    render_frame<true>(input, output, plan, identity, intermediate, shutter);
+}
+
+extern "C" __global__ void kinejolt_render_unblurred(Image input, Image output, const __grid_constant__ FramePlan plan,
+    unsigned int identity, Image intermediate, const __grid_constant__ ShutterTransforms shutter) {
+    render_frame<false>(input, output, plan, identity, intermediate, shutter);
 }

@@ -131,14 +131,7 @@ fn map_axis(base: f32, delta: i32, start: i32, end: i32, period_size: i32, inter
         default: { return end; }
     }
 }
-fn lookup(base: vec2<f32>, delta: vec2<i32>, intermediate: bool) -> vec4<f32> {
-    let bounds = frame.plan.bounds;
-    var rect = bounds;
-    if intermediate { rect = frame.intermediate; }
-    let p = vec2<i32>(
-        map_axis(base.x, delta.x, rect.left, rect.right, bounds.right - bounds.left, intermediate),
-        map_axis(base.y, delta.y, rect.top, rect.bottom, bounds.bottom - bounds.top, intermediate),
-    );
+fn read_tap(rect: Rect, p: vec2<i32>, intermediate: bool) -> vec4<f32> {
     if !inside(rect, p) { return vec4<f32>(0.0); }
     if intermediate { return blur_image[pixel_index(rect, p)]; }
     return read_pixel(p, true);
@@ -150,11 +143,22 @@ fn interpolate(point: vec2<f32>, intermediate: bool) -> vec4<f32> {
     let p = point - vec2<f32>(0.5);
     let base = floor(p);
     let fraction = p - base;
-    let a = lookup(base, vec2<i32>(0), intermediate);
+    let bounds = frame.plan.bounds;
+    var rect = bounds;
+    if intermediate { rect = frame.intermediate; }
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+
+    let x0 = map_axis(base.x, 0, rect.left, rect.right, width, intermediate);
+    let y0 = map_axis(base.y, 0, rect.top, rect.bottom, height, intermediate);
+    let a = read_tap(rect, vec2<i32>(x0, y0), intermediate);
     if all(fraction == vec2<f32>(0.0)) { return a; }
-    let b = lookup(base, vec2<i32>(1, 0), intermediate);
-    let c = lookup(base, vec2<i32>(0, 1), intermediate);
-    let d = lookup(base, vec2<i32>(1, 1), intermediate);
+
+    let x1 = map_axis(base.x, 1, rect.left, rect.right, width, intermediate);
+    let y1 = map_axis(base.y, 1, rect.top, rect.bottom, height, intermediate);
+    let b = read_tap(rect, vec2<i32>(x1, y0), intermediate);
+    let c = read_tap(rect, vec2<i32>(x0, y1), intermediate);
+    let d = read_tap(rect, vec2<i32>(x1, y1), intermediate);
     return blend(blend(a, c, fraction.y), blend(b, d, fraction.y), fraction.x);
 }
 fn seam(point: vec2<f32>) -> vec4<f32> {
