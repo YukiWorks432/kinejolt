@@ -18,6 +18,8 @@ use controls::Id;
 #[derive(Default)]
 struct Plugin {
     id: std::sync::OnceLock<ae::aegp::PluginId>,
+    #[cfg(all(windows, feature = "cuda"))]
+    premiere_cuda: cuda::software::Renderer,
 }
 
 ae::define_effect!(Plugin, (), Id);
@@ -93,7 +95,15 @@ impl AdobePluginGlobal for Plugin {
                 mut out_layer,
             } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;
-                cpu::classic(input, &in_layer, &mut out_layer, settings, params)?;
+                cpu::classic(
+                    input,
+                    &in_layer,
+                    &mut out_layer,
+                    settings,
+                    params,
+                    #[cfg(all(windows, feature = "cuda"))]
+                    &self.premiere_cuda,
+                )?;
             }
             ae::Command::SmartPreRender { mut extra } => {
                 let settings = controls::read(|id| controls::ae_value(params, id))?;

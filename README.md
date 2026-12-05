@@ -105,6 +105,8 @@ Adobe アプリを終了し、展開したプラグインを共有の MediaCore 
 
 対象は After Effects 27 と Premiere Pro 27 です。Windows x64 は CPU と対応 NVIDIA デバイスでの CUDA、macOS 15 以降の Apple Silicon は CPU を対象にしています。macOS の検証はビルド、テストとバンドル検査までです。
 
+Windows の Premiere Pro では、CPU 側の画像バッファを受け取った場合も、対応する NVIDIA デバイスに画像を転送して CUDA で描画できます。CUDA を利用できないフレームは CPU で描画します。
+
 リポジトリのルートで実行します。Rust のツールチェーンは rust-toolchain.toml で指定します。梱包に Python 3 を使用します。
 
 **Windows x64** では Visual Studio の C++ ビルドツール、Windows SDK と [uv](https://docs.astral.sh/uv/getting-started/installation/) を使用します。uv で Python 3.13 の仮想環境を作り、その環境に CUDA カーネルをコンパイルする NVRTC 12.8.93 を入れます。梱包や CUDA 付きの Cargo コマンドは、仮想環境を有効にした PowerShell で実行します。
@@ -132,7 +134,10 @@ Windows のビルド環境で `python scripts/package.py --benchmark` を実行�
 
 - `gpu_entry`、`gpu_device`、`gpu_create` は GPU 機能の登録結果、Premiere が選んだデバイス、CUDA の初期化結果を示します。`status=0` は成功です。`gpu_driver_error` に失敗した CUDA API とエラー番号が出ます。
 - `cpu_render` は CPU の画素処理、`cuda_render` は Premiere の CUDA コールバックです。`active_transforms` はモーションブラーに使った変形の数です。`cuda_render` は `stage=gpu_dispatch` と `status=0` がそろった行で GPU 描画の成功を確認できます。
+- `cpu_callback_cuda` は Premiere の CPU コールバックから CUDA を試した結果です。`status=ok` は転送と描画の完了、`status=fallback` は CPU 描画への切り替えを示します。`upload_us`、`kernel_us`、`download_us` は入力転送、CUDA 描画、出力転送の時間です。`total_us` は初期化と描画待ちを含む経過時間です。
 - `cpu_prepare` の `plan_us` は CPU 経路で描画計画を作る時間です。CUDA 経路の `shutter_us` は露光時刻の設定を読む時間、`pixels_us` は GPU コマンドの発行から同期までの時間です。時間の単位はマイクロ秒です。
+
+画素差も確認する場合は、Premiere Pro を起動するプロセスで `KINEJOLT_BENCHMARK_COMPARE_CUDA` に `1920x1080@0.542208,1920x1080@1.209542` のように解像度とクリップ内時刻（秒）を指定します。最大8件を指定でき、条件に一致した各フレームを一度だけ比較します。`cpu_callback_cuda_compare` は同じ入力と描画計画を CPU で描画し、基準描画時間 `reference_us`、各 RGBA 成分の最大絶対差 `max_diff_rgba`、差のある画素数 `different_pixels` を記録します。性能計測ではこの環境変数を外してください。
 
 ### 新しいバージョンの配布
 

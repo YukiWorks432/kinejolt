@@ -3,9 +3,7 @@ use kinejolt_core::{FramePlan, Rect, RenderPlan, Shutter, Transform};
 use std::ffi::{CStr, c_void};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::FreeLibrary;
-use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 type Handle = *mut c_void;
 type Status = i32;
@@ -28,6 +26,21 @@ type Launch = unsafe extern "system" fn(
     *mut Handle,
     *mut Handle,
 ) -> Status;
+
+macro_rules! symbol {
+    ($library:expr, $name:literal, $ty:ty) => {{
+        let pointer = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                ($library).0 as Handle,
+                concat!($name, "\0").as_ptr(),
+            )
+        }
+        .ok_or(Failure($name, 0))?;
+        // 各関数ポインタの ABI は CUDA Driver API の宣言と一致する。
+        unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(pointer) }
+    }};
+}
+pub(crate) mod software;
 
 struct Library(usize);
 
@@ -66,25 +79,16 @@ struct Driver {
 impl Driver {
     fn open() -> Result<Self, Failure> {
         let library = Library::open()?;
-        macro_rules! symbol {
-            ($name:literal, $ty:ty) => {{
-                let pointer =
-                    unsafe { GetProcAddress(library.0 as Handle, concat!($name, "\0").as_ptr()) }
-                        .ok_or(Failure($name, 0))?;
-                // 各関数ポインタの ABI は CUDA Driver API の宣言と一致する。
-                unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(pointer) }
-            }};
-        }
         Ok(Self {
-            push: symbol!("cuCtxPushCurrent_v2", Push),
-            pop: symbol!("cuCtxPopCurrent_v2", Pop),
-            load: symbol!("cuModuleLoadData", Load),
-            get: symbol!("cuModuleGetFunction", GetFunction),
-            launch: symbol!("cuLaunchKernel", Launch),
-            sync: symbol!("cuStreamSynchronize", Push),
-            unload: symbol!("cuModuleUnload", Push),
-            allocate: symbol!("cuMemAlloc_v2", Allocate),
-            free: symbol!("cuMemFree_v2", Free),
+            push: symbol!(library, "cuCtxPushCurrent_v2", Push),
+            pop: symbol!(library, "cuCtxPopCurrent_v2", Pop),
+            load: symbol!(library, "cuModuleLoadData", Load),
+            get: symbol!(library, "cuModuleGetFunction", GetFunction),
+            launch: symbol!(library, "cuLaunchKernel", Launch),
+            sync: symbol!(library, "cuStreamSynchronize", Push),
+            unload: symbol!(library, "cuModuleUnload", Push),
+            allocate: symbol!(library, "cuMemAlloc_v2", Allocate),
+            free: symbol!(library, "cuMemFree_v2", Free),
             _library: library,
         })
     }
@@ -116,7 +120,7 @@ impl Drop for DeviceBuffer<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Failure(&'static str, Status);
 
 impl Failure {
@@ -134,11 +138,23 @@ fn check(name: &'static str, status: Status) -> Result<(), Failure> {
 }
 
 #[repr(u32)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Format {
     AeBgraF32 = 0,
     PrBgraF32 = 1,
     PrBgraF16 = 2,
+    PrBgra8 = 3,
+    PrArgb8 = 4,
+}
+
+impl Format {
+    fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::PrBgra8 | Self::PrArgb8 => 4,
+            Self::PrBgraF16 => 8,
+            Self::AeBgraF32 | Self::PrBgraF32 => 16,
+        }
+    }
 }
 
 #[repr(C)]
@@ -168,10 +184,7 @@ impl Image {
         rect: Rect,
         format: Format,
     ) -> Result<Self, Failure> {
-        let pixel_bytes = match format {
-            Format::PrBgraF16 => 8,
-            _ => 16,
-        };
+        let pixel_bytes = format.bytes_per_pixel();
         if rect.width() < 1
             || rect.height() < 1
             || address.is_null()
