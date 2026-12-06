@@ -12,4 +12,4 @@ benchmark = ["driver"]
 
 [target.'cfg(windows)'.dependencies]
 kinejolt-core = { path = "../core" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
