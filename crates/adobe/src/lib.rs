@@ -9,11 +9,13 @@ mod cpu;
 #[cfg(all(windows, feature = "cuda"))]
 use kinejolt_cuda as cuda;
 mod locale;
+mod motion_context;
 #[cfg(all(windows, feature = "cuda"))]
 mod pr_cuda;
 mod time_graph;
 
 use controls::Id;
+use motion_context::MotionContext;
 
 #[derive(Default)]
 struct Plugin {
@@ -93,19 +95,19 @@ impl AdobePluginGlobal for Plugin {
                 in_layer,
                 mut out_layer,
             } => {
-                let settings = controls::read(|id| controls::ae_value(params, id))?;
+                let motion = MotionContext::read(input, params, self.id.get().copied())?;
                 cpu::classic(
                     input,
                     &in_layer,
                     &mut out_layer,
-                    settings,
+                    motion,
                     params,
                     &self.renderer,
                 )?;
             }
             ae::Command::SmartPreRender { mut extra } => {
-                let settings = controls::read(|id| controls::ae_value(params, id))?;
-                cpu::pre_render(input, &mut extra, settings, params)?;
+                let motion = MotionContext::read(input, params, self.id.get().copied())?;
+                cpu::pre_render(input, &mut extra, motion, params)?;
                 #[cfg(all(windows, feature = "cuda"))]
                 let possible = ae_cuda::possible(&extra);
                 #[cfg(not(all(windows, feature = "cuda")))]
@@ -131,7 +133,7 @@ impl AdobePluginGlobal for Plugin {
                 time_graph::refresh(params, input);
             }
             ae::Command::Event { mut extra } => {
-                let _ = time_graph::event(input, params, &mut extra);
+                let _ = time_graph::event(input, params, &mut extra, self.id.get().copied());
             }
             ae::Command::UpdateParamsUi => {
                 time_graph::refresh(params, input);

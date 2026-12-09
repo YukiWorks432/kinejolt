@@ -106,6 +106,8 @@ pub enum Id {
     ShutterSamples = 1103,
     MotionBlurReset = 1104,
     MotionBlurEnd = 1105,
+    TimeOrigin = 1106,
+    RandomizeByIndex = 1107,
 }
 use Id::*;
 
@@ -115,6 +117,7 @@ pub enum Kind {
     Number(f64, f64, f64, i16),
     Percent(f64, f64, f64, i16),
     Integer(f64, f64, f64),
+    Checkbox(bool),
     GroupStart { collapsed: bool },
     GroupEnd,
     Reset,
@@ -353,6 +356,23 @@ pub const SPECS: &[Spec] = &[
         en: "Seed",
         ja: "シード",
         kind: Kind::Integer(-1000000.0, 1000000.0, 0.0),
+        show: Animated,
+    },
+    Spec {
+        id: TimeOrigin,
+        en: "Start Time",
+        ja: "開始時間",
+        kind: Kind::Menu(
+            &["Composition Start Time", "Layer Start Time"],
+            &["コンポジションの開始時間", "レイヤーの開始時間"],
+        ),
+        show: Animated,
+    },
+    Spec {
+        id: RandomizeByIndex,
+        en: "Randomize Seed by Index",
+        ja: "シードの自動変更",
+        kind: Kind::Checkbox(true),
         show: Animated,
     },
     Spec {
@@ -781,6 +801,7 @@ impl Kind {
     pub fn limits(self) -> (f64, f64, f64) {
         match self {
             Kind::Menu(en, _) => (1.0, en.len() as f64, if en == OCTAVES { 2.0 } else { 1.0 }),
+            Kind::Checkbox(default) => (0.0, 1.0, f64::from(u8::from(default))),
             Kind::Number(min, max, default, _)
             | Kind::Percent(min, max, default, _)
             | Kind::Integer(min, max, default) => (min, max, default),
