@@ -1,4 +1,5 @@
 use crate::{ae, controls};
+use ae::AsPtr;
 use controls::Id;
 use kinejolt_core::Motion;
 
@@ -33,15 +34,8 @@ impl MotionContext {
         };
         let indices = if controls::ae_value(params, Id::RandomizeByIndex)? != 0.0 {
             let plugin_id = plugin_id.ok_or(ae::Error::InvalidParms)?;
-            let effect = effect.aegp_effect(plugin_id)?;
-            let streams = ae::aegp::suites::Stream::new()?;
-            // プリセットはエフェクト直下のストリーム。親から適用順を取得する。
             let preset = params.index(Id::Preset).ok_or(ae::Error::InvalidIndex)?;
-            let stream =
-                streams.new_effect_stream_by_index(effect.as_ptr(), plugin_id, preset as i32)?;
-            let dynamic = ae::aegp::suites::DynamicStream::new()?;
-            let parent = dynamic.new_parent_stream_ref(stream.as_ptr(), plugin_id)?;
-            let index = dynamic.stream_index_in_parent(parent.as_ptr())?;
+            let index = effect_index(input, plugin_id, preset as i32)?;
             Some((layer.index()? as u32, index as u32))
         } else {
             None
@@ -69,6 +63,36 @@ impl MotionContext {
             _ => value,
         }
     }
+}
+
+fn effect_index(
+    input: ae::InData,
+    plugin_id: ae::aegp::PluginId,
+    parameter_index: i32,
+) -> Result<i32, ae::Error> {
+    use ae::aegp::suites::{DynamicStream, Effect, PFInterface, Stream};
+
+    let effects = Effect::new()?;
+    let streams = Stream::new()?;
+    let dynamic = DynamicStream::new()?;
+    let effect = PFInterface::new()?.new_effect_for_effect(input.effect_ref(), plugin_id)?;
+
+    // エフェクト直下のパラメーターをたどり、エフェクトの適用順を読む。
+    // 取得後のいずれかの呼び出しが失敗しても、各解放を試みて SDK エラーを返す。
+    let index = streams
+        .new_effect_stream_by_index(effect.as_ptr(), plugin_id, parameter_index)
+        .and_then(|mut parameter| {
+            parameter.set_owned(false);
+            let index = dynamic
+                .new_parent_stream_ref(parameter.as_ptr(), plugin_id)
+                .and_then(|mut parent| {
+                    parent.set_owned(false);
+                    let index = dynamic.stream_index_in_parent(parent.as_ptr());
+                    streams.dispose_stream(&mut parent).and(index)
+                });
+            streams.dispose_stream(&mut parameter).and(index)
+        });
+    effects.dispose_effect(effect.as_ptr()).and(index)
 }
 
 #[cfg(test)]
