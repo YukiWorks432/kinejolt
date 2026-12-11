@@ -29,10 +29,10 @@ pub(crate) fn register(
                 if name.to_bytes_with_nul().len() > 32 {
                     return None;
                 }
-                let options = if let Kind::Menu(_, ja) = spec.kind {
-                    Some(encode(&ja.join("|"))?)
-                } else {
-                    None
+                let options = match spec.kind {
+                    Kind::Menu(_, ja) => Some(encode(&ja.join("|"))?),
+                    Kind::Checkbox(_) => Some(encode("インデックスごとにシードをランダムにする")?),
+                    _ => None,
                 };
                 Some((name, options))
             })
@@ -44,7 +44,7 @@ pub(crate) fn register(
         let (min, max) = spec.valid_range();
         let default = spec.initial_value();
         let mut flags = match spec.kind {
-            Kind::Menu(..) | Kind::Reset => {
+            Kind::Menu(..) | Kind::Checkbox(..) | Kind::Reset => {
                 ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY
             }
             Kind::GroupStart { collapsed: true } => ae::ParamFlag::START_COLLAPSED,
@@ -63,6 +63,8 @@ pub(crate) fn register(
                     | Sync
                     | Octaves
                     | Seed
+                    | TimeOrigin
+                    | RandomizeByIndex
                     | SlideRate
                     | SlideSeed
                     | ZoomRate
@@ -77,9 +79,13 @@ pub(crate) fn register(
         if matches!(spec.id, Octaves | ShutterSamples) {
             flags |= ae::ParamFlag::CANNOT_INTERP | ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
         }
-        let invisible = !shown(spec.show, |id| {
-            Ok::<_, ae::Error>(id.spec().initial_value())
-        })?;
+        if matches!(spec.id, TimeOrigin | RandomizeByIndex) {
+            flags |= ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
+        }
+        let invisible = (input.is_premiere() && matches!(spec.id, TimeOrigin | RandomizeByIndex))
+            || !shown(spec.show, |id| {
+                Ok::<_, ae::Error>(id.spec().initial_value())
+            })?;
         let add = |param: &mut ae::ParamDef| {
             if let Some((name, _)) = localized {
                 let raw = &mut param.as_mut().name_do_not_use_directly;
@@ -145,6 +151,18 @@ pub(crate) fn register(
                     add(param)
                 })?;
             }
+            Kind::Checkbox(enabled) => {
+                let def = ae::CheckBoxDef::setup(|checkbox| {
+                    checkbox.set_default(enabled);
+                    checkbox.set_value(enabled);
+                });
+                params.add_customized(spec.id, spec.en, def, |param| {
+                    if let Some((_, Some(label))) = localized {
+                        param.as_mut().u.bd.u.nameptr = label.as_ptr();
+                    }
+                    add(param)
+                })?;
+            }
             Kind::Integer(..) => {
                 let def = ae::SliderDef::setup(|slider| {
                     slider.set_slider_min(slider_min as i32);
@@ -200,6 +218,7 @@ pub(crate) fn ae_value_at(
 fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
     let value = match id.spec().kind {
         Kind::Menu(..) => f64::from(param.as_popup()?.value()),
+        Kind::Checkbox(..) => f64::from(u8::from(param.as_checkbox()?.value())),
         Kind::Integer(..) => f64::from(param.as_slider()?.value()),
         Kind::Number(..) | Kind::Percent(..) => param.as_float_slider()?.value(),
         Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Reset | Kind::Graph => {
@@ -254,6 +273,9 @@ fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Resul
     match spec.kind {
         Kind::Menu(..) => {
             param.as_popup_mut()?.set_value(value as i32);
+        }
+        Kind::Checkbox(..) => {
+            param.as_checkbox_mut()?.set_value(value != 0.0);
         }
         Kind::Integer(..) => {
             param.as_slider_mut()?.set_value(value as i32);
@@ -319,7 +341,8 @@ pub(crate) fn visibility(
             if matches!(spec.show, Always) {
                 continue;
             }
-            let hidden = !shown(spec.show, |id| ae_value(params, id))?;
+            let hidden = matches!(spec.id, TimeOrigin | RandomizeByIndex)
+                || !shown(spec.show, |id| ae_value(params, id))?;
             let param = params.get(spec.id)?;
             if param.ui_flags().contains(ae::ParamUIFlags::INVISIBLE) == hidden {
                 continue;
@@ -386,6 +409,10 @@ mod tests {
                     raw[index].u.fs_d.value = default;
                     ae::ParamType::FloatSlider
                 }
+                Kind::Checkbox(enabled) => {
+                    raw[index].u.bd.value = i32::from(enabled);
+                    ae::ParamType::CheckBox
+                }
                 Kind::Graph => ae::ParamType::NoData,
                 _ => continue,
             };
@@ -441,27 +468,30 @@ mod tests {
             let mut context = unsafe { std::mem::zeroed::<PF_Context>() };
             context.w_type = PF_Window_EFFECT as _;
             let mut other = context;
-            let fire =
-                |params: &mut ae::Parameters<Id>, context: &mut PF_Context, kind, x, released| {
-                    let mut handle = std::ptr::from_mut(context);
-                    let mut raw = unsafe { std::mem::zeroed::<PF_EventExtra>() };
-                    raw.contextH = &mut handle;
-                    raw.e_type = kind;
-                    raw.effect_win.index = params.index(TimeGraph).unwrap() as _;
-                    raw.effect_win.area = PF_EA_CONTROL as _;
-                    raw.effect_win.current_frame = PF_Rect {
-                        left: 20,
-                        right: 355,
-                        top: 14,
-                        bottom: 160,
-                    };
-                    raw.u.do_click.screen_point = PF_Point { h: x, v: 137 };
-                    raw.u.do_click.last_time = released;
-                    let mut event = ae::EventExtra::from_raw(&mut raw);
-                    crate::time_graph::event(ae::InData::from_raw(&input), params, &mut event)
-                        .unwrap();
-                    ae::EventOutFlags::from_bits_truncate(raw.evt_out_flags)
+            let fire = |params: &mut ae::Parameters<Id>,
+                        context: &mut PF_Context,
+                        kind,
+                        x,
+                        released| {
+                let mut handle = std::ptr::from_mut(context);
+                let mut raw = unsafe { std::mem::zeroed::<PF_EventExtra>() };
+                raw.contextH = &mut handle;
+                raw.e_type = kind;
+                raw.effect_win.index = params.index(TimeGraph).unwrap() as _;
+                raw.effect_win.area = PF_EA_CONTROL as _;
+                raw.effect_win.current_frame = PF_Rect {
+                    left: 20,
+                    right: 355,
+                    top: 14,
+                    bottom: 160,
                 };
+                raw.u.do_click.screen_point = PF_Point { h: x, v: 137 };
+                raw.u.do_click.last_time = released;
+                let mut event = ae::EventExtra::from_raw(&mut raw);
+                crate::time_graph::event(ae::InData::from_raw(&input), params, &mut event, None)
+                    .unwrap();
+                ae::EventOutFlags::from_bits_truncate(raw.evt_out_flags)
+            };
 
             fire(params, &mut context, PF_Event_DO_CLICK, 231, 0);
             let preview = fire(params, &mut context, PF_Event_DRAG, 275, 0);

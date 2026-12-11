@@ -56,3 +56,23 @@ fn png_preserves_hidden_rgb_and_applies_exposure_to_premultiplied_pixels() {
     std::fs::remove_file(source).unwrap();
     std::fs::remove_dir(folder).unwrap();
 }
+
+#[test]
+fn adobe_only_motion_parameters_cannot_be_silently_ignored() {
+    for argument in ["TimeOrigin=2", "1106=2", "RandomizeByIndex=0", "1107=0"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_kinejolt-cli"))
+            .args([
+                "render",
+                "--pattern",
+                "chart",
+                "--output",
+                "unused.png",
+                "--set",
+                argument,
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("不明なパラメーター"));
+    }
+}

@@ -205,7 +205,7 @@ fn render_cpu(source: &Frame, target: &mut Frame, plan: &RenderPlan) -> Result<(
 }
 
 fn value_parameter(id: Id) -> bool {
-    id != Id::Preset
+    !matches!(id, Id::Preset | Id::TimeOrigin)
         && matches!(
             id.spec().kind,
             Kind::Menu(..) | Kind::Number(..) | Kind::Integer(..) | Kind::Percent(..)

@@ -490,6 +490,12 @@ impl Settings {
 }
 
 impl Motion {
+    /// 入力シードの全ビットを保ち、レイヤーとエフェクトの順を別々に混ぜる。
+    pub fn seed_by_index(seed: i32, layer: u32, effect: u32) -> i32 {
+        let indices = (u64::from(layer) << 32) | u64::from(effect);
+        ((mix_bits(indices) >> 32) as u32 ^ seed as u32) as i32
+    }
+
     /// 1回のイベントの中で、開始を0、終了を1とした包絡線。範囲外は None。
     pub fn event_envelope(self, position: f32) -> Option<f32> {
         if !(0.0..1.0).contains(&position) {
@@ -578,12 +584,15 @@ impl Motion {
 }
 
 fn random(tick: i64, seed: u32) -> f32 {
-    let mut value = (tick as u64)
-        .wrapping_add(u64::from(seed) << 32)
-        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let value = (tick as u64).wrapping_add(u64::from(seed) << 32);
+    (mix_bits(value) >> 40) as f32 / 16_777_216.0
+}
+
+fn mix_bits(input: u64) -> u64 {
+    let mut value = input.wrapping_add(0x9e37_79b9_7f4a_7c15);
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((value ^ (value >> 31)) >> 40) as f32 / 16_777_216.0
+    value ^ (value >> 31)
 }
 
 fn mix(left: f32, right: f32, amount: f32) -> f32 {
