@@ -1,4 +1,4 @@
-use crate::{ae, controls, cpu, locale};
+use crate::{ae, controls, locale};
 use ae::drawbot::{ColorRgba, PointF32, RectF32, TextAlignment, TextTruncation};
 use controls::Id;
 use kinejolt_core::{Mode, Motion, Settings};
@@ -47,6 +47,7 @@ pub(crate) fn event(
     input: ae::InData,
     params: &mut ae::Parameters<Id>,
     event: &mut ae::EventExtra,
+    plugin_id: Option<ae::aegp::PluginId>,
 ) -> Result<(), ae::Error> {
     let context = event.as_ref().contextH;
     if context.is_null() {
@@ -81,7 +82,7 @@ pub(crate) fn event(
     let Some(plot) = Plot::new(frame) else {
         return Ok(());
     };
-    let settings = controls::read(|id| controls::ae_value(params, id))?;
+    let mut settings = controls::read(|id| controls::ae_value(params, id))?;
     let has_shape = settings.motion.event_envelope(0.0).is_some();
     let shape = has_shape && timing == 0;
     let duration = if !shape || pending == 0 {
@@ -93,7 +94,18 @@ pub(crate) fn event(
     match event.event() {
         ae::Event::Draw(_) => {
             if !event.in_flags().contains(ae::EventInFlags::DONT_DRAW) {
-                draw(event, &plot, settings, shape, has_shape, duration, input)?;
+                let motion = crate::MotionContext::read(input, params, plugin_id)?;
+                settings.motion.seed =
+                    motion.value(Id::Seed, f64::from(settings.motion.seed)) as i32;
+                draw(
+                    event,
+                    &plot,
+                    settings,
+                    shape,
+                    has_shape,
+                    duration,
+                    (motion.seconds, locale::japanese(input)),
+                )?;
                 event.set_event_out_flags(ae::EventOutFlags::HANDLED_EVENT);
             }
             return Ok(());
@@ -202,7 +214,7 @@ fn draw(
     shape: bool,
     has_shape: bool,
     duration: f64,
-    input: ae::InData,
+    (now, japanese): (f64, bool),
 ) -> Result<(), ae::Error> {
     const BG: ColorRgba = ColorRgba {
         red: 0.11,
@@ -264,7 +276,6 @@ fn draw(
     surface.stroke_path(&supplier.new_pen(&GRID, 1.0)?, &axes)?;
 
     settings.motion.duration = duration as f32 / 100.0;
-    let now = cpu::seconds(input);
     let mut slide = supplier.new_path()?;
     let mut scale = supplier.new_path()?;
     let time = if shape {
@@ -346,7 +357,6 @@ fn draw(
             (plot.right - x).max(1.0),
         )
     };
-    let japanese = locale::japanese(input);
     let local = |ja: &'static str, en: &'static str| if japanese { ja } else { en };
     let title = if shape {
         local("1回の形  >  発生タイミング", "Event Shape  >  Timing")

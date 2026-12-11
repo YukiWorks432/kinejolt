@@ -4,6 +4,7 @@ fn main() {
     let mut flags2 = OutFlags2::FloatColorAware
         | OutFlags2::ParamGroupStartCollapsedFlag
         | OutFlags2::SupportsSmartRender
+        | OutFlags2::IMixGuidDependencies
         | OutFlags2::AutomaticWideTimeInput
         | OutFlags2::SupportsThreadedRendering
         | OutFlags2::SupportsGetFlattenedSequenceData;

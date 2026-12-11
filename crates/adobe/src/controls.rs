@@ -29,10 +29,10 @@ pub(crate) fn register(
                 if name.to_bytes_with_nul().len() > 32 {
                     return None;
                 }
-                let options = if let Kind::Menu(_, ja) = spec.kind {
-                    Some(encode(&ja.join("|"))?)
-                } else {
-                    None
+                let options = match spec.kind {
+                    Kind::Menu(_, ja) => Some(encode(&ja.join("|"))?),
+                    Kind::Checkbox(_) => Some(encode("インデックスごとにシードをランダムにする")?),
+                    _ => None,
                 };
                 Some((name, options))
             })
@@ -44,7 +44,7 @@ pub(crate) fn register(
         let (min, max) = spec.valid_range();
         let default = spec.initial_value();
         let mut flags = match spec.kind {
-            Kind::Menu(..) | Kind::Button => {
+            Kind::Menu(..) | Kind::Checkbox(..) | Kind::Button => {
                 ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY
             }
             Kind::GroupStart { collapsed: true } => ae::ParamFlag::START_COLLAPSED,
@@ -65,6 +65,8 @@ pub(crate) fn register(
                     | Sync
                     | Octaves
                     | Seed
+                    | TimeOrigin
+                    | RandomizeByIndex
                     | SlideRate
                     | SlideSeed
                     | ZoomRate
@@ -84,13 +86,20 @@ pub(crate) fn register(
         }
         if matches!(
             spec.id,
-            SpeedUnit | Tempo | BeatInterval | BeatOrigin | SharedEventStart
+            SpeedUnit
+                | Tempo
+                | BeatInterval
+                | BeatOrigin
+                | SharedEventStart
+                | TimeOrigin
+                | RandomizeByIndex
         ) {
             flags |= ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
         }
-        let invisible = !shown(spec.show, |id| {
-            Ok::<_, ae::Error>(id.spec().initial_value())
-        })?;
+        let invisible = (input.is_premiere() && matches!(spec.id, TimeOrigin | RandomizeByIndex))
+            || !shown(spec.show, |id| {
+                Ok::<_, ae::Error>(id.spec().initial_value())
+            })?;
         let add = |param: &mut ae::ParamDef| {
             if let Some((name, _)) = localized {
                 let raw = &mut param.as_mut().name_do_not_use_directly;
@@ -156,6 +165,18 @@ pub(crate) fn register(
                     add(param)
                 })?;
             }
+            Kind::Checkbox(enabled) => {
+                let def = ae::CheckBoxDef::setup(|checkbox| {
+                    checkbox.set_default(enabled);
+                    checkbox.set_value(enabled);
+                });
+                params.add_customized(spec.id, spec.en, def, |param| {
+                    if let Some((_, Some(label))) = localized {
+                        param.as_mut().u.bd.u.nameptr = label.as_ptr();
+                    }
+                    add(param)
+                })?;
+            }
             Kind::Integer(..) => {
                 let def = ae::SliderDef::setup(|slider| {
                     slider.set_slider_min(slider_min as i32);
@@ -211,6 +232,7 @@ pub(crate) fn ae_value_at(
 fn ae_param_value(param: &ae::ParamDef, id: Id) -> Result<f64, ae::Error> {
     let value = match id.spec().kind {
         Kind::Menu(..) => f64::from(param.as_popup()?.value()),
+        Kind::Checkbox(..) => f64::from(u8::from(param.as_checkbox()?.value())),
         Kind::Integer(..) => f64::from(param.as_slider()?.value()),
         Kind::Number(..) | Kind::Percent(..) => param.as_float_slider()?.value(),
         Kind::GroupStart { .. } | Kind::GroupEnd | Kind::Button | Kind::Graph => {
@@ -266,6 +288,9 @@ fn write_value(params: &mut ae::Parameters<Id>, spec: Spec, value: f64) -> Resul
         Kind::Menu(..) => {
             param.as_popup_mut()?.set_value(value as i32);
         }
+        Kind::Checkbox(..) => {
+            param.as_checkbox_mut()?.set_value(value != 0.0);
+        }
         Kind::Integer(..) => {
             param.as_slider_mut()?.set_value(value as i32);
         }
@@ -298,9 +323,9 @@ pub(crate) fn may_change_visibility(parameter_index: usize) -> bool {
 pub(crate) fn parameter_changed(
     params: &mut ae::Parameters<Id>,
     parameter_index: usize,
-    seconds: f64,
+    beat_origin: Option<f64>,
 ) -> Result<(), ae::Error> {
-    if params.index(SetBeatOrigin) == Some(parameter_index) {
+    if let Some(seconds) = beat_origin {
         write_value(params, *BeatOrigin.spec(), checked(BeatOrigin, seconds))?;
     } else if params.index(Preset) == Some(parameter_index) {
         let selection = ae_value(params, Preset)? as i32;
@@ -341,7 +366,8 @@ pub(crate) fn visibility(
             if matches!(spec.show, Always) {
                 continue;
             }
-            let hidden = !shown(spec.show, |id| ae_value(params, id))?;
+            let hidden = matches!(spec.id, TimeOrigin | RandomizeByIndex)
+                || !shown(spec.show, |id| ae_value(params, id))?;
             let param = params.get(spec.id)?;
             if param.ui_flags().contains(ae::ParamUIFlags::INVISIBLE) == hidden {
                 continue;
@@ -408,6 +434,10 @@ mod tests {
                     raw[index].u.fs_d.value = default;
                     ae::ParamType::FloatSlider
                 }
+                Kind::Checkbox(enabled) => {
+                    raw[index].u.bd.value = i32::from(enabled);
+                    ae::ParamType::CheckBox
+                }
                 Kind::Graph => ae::ParamType::NoData,
                 Kind::Button => ae::ParamType::Button,
                 _ => continue,
@@ -432,7 +462,7 @@ mod tests {
 
     fn select_preset(params: &mut ae::Parameters<Id>, selection: i32) {
         set_menu(params, Preset, selection);
-        parameter_changed(params, Preset.parameter_index(), 0.0).unwrap();
+        parameter_changed(params, Preset.parameter_index(), None).unwrap();
     }
 
     fn set_slider(params: &mut ae::Parameters<Id>, id: Id, value: i32) {
@@ -486,7 +516,7 @@ mod tests {
                 shown(id.spec().show, |id| ae_value(params, id)).unwrap()
             };
             // A supervised button callback supplies the current effect time.
-            parameter_changed(params, SetBeatOrigin.parameter_index(), -0.125).unwrap();
+            parameter_changed(params, SetBeatOrigin.parameter_index(), Some(-0.125)).unwrap();
             assert!(visible(params, BeatOrigin));
             assert!(!visible(params, SharedEventStart));
             select_preset(params, 3);
@@ -507,7 +537,7 @@ mod tests {
                 -0.125
             );
 
-            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), None).unwrap();
             assert_eq!(read_params(params).motion.mode, Mode::Static);
             assert!(!visible(params, SpeedUnit));
             assert!(!visible(params, BeatOrigin));
@@ -556,27 +586,30 @@ mod tests {
             let mut context = unsafe { std::mem::zeroed::<PF_Context>() };
             context.w_type = PF_Window_EFFECT as _;
             let mut other = context;
-            let fire =
-                |params: &mut ae::Parameters<Id>, context: &mut PF_Context, kind, x, released| {
-                    let mut handle = std::ptr::from_mut(context);
-                    let mut raw = unsafe { std::mem::zeroed::<PF_EventExtra>() };
-                    raw.contextH = &mut handle;
-                    raw.e_type = kind;
-                    raw.effect_win.index = params.index(TimeGraph).unwrap() as _;
-                    raw.effect_win.area = PF_EA_CONTROL as _;
-                    raw.effect_win.current_frame = PF_Rect {
-                        left: 20,
-                        right: 355,
-                        top: 14,
-                        bottom: 160,
-                    };
-                    raw.u.do_click.screen_point = PF_Point { h: x, v: 137 };
-                    raw.u.do_click.last_time = released;
-                    let mut event = ae::EventExtra::from_raw(&mut raw);
-                    crate::time_graph::event(ae::InData::from_raw(&input), params, &mut event)
-                        .unwrap();
-                    ae::EventOutFlags::from_bits_truncate(raw.evt_out_flags)
+            let fire = |params: &mut ae::Parameters<Id>,
+                        context: &mut PF_Context,
+                        kind,
+                        x,
+                        released| {
+                let mut handle = std::ptr::from_mut(context);
+                let mut raw = unsafe { std::mem::zeroed::<PF_EventExtra>() };
+                raw.contextH = &mut handle;
+                raw.e_type = kind;
+                raw.effect_win.index = params.index(TimeGraph).unwrap() as _;
+                raw.effect_win.area = PF_EA_CONTROL as _;
+                raw.effect_win.current_frame = PF_Rect {
+                    left: 20,
+                    right: 355,
+                    top: 14,
+                    bottom: 160,
                 };
+                raw.u.do_click.screen_point = PF_Point { h: x, v: 137 };
+                raw.u.do_click.last_time = released;
+                let mut event = ae::EventExtra::from_raw(&mut raw);
+                crate::time_graph::event(ae::InData::from_raw(&input), params, &mut event, None)
+                    .unwrap();
+                ae::EventOutFlags::from_bits_truncate(raw.evt_out_flags)
+            };
 
             fire(params, &mut context, PF_Event_DO_CLICK, 231, 0);
             let preview = fire(params, &mut context, PF_Event_DRAG, 275, 0);
@@ -660,7 +693,7 @@ mod tests {
                 (2, [SlidePercentX, SlidePercentY], [240.0, -270.0]),
             ] {
                 set_menu(params, SlideUnit, unit);
-                parameter_changed(params, SlideUnit.parameter_index(), 0.0).unwrap();
+                parameter_changed(params, SlideUnit.parameter_index(), None).unwrap();
                 let plan = read_params(params).prepare(0.0, BOUNDS, [1.0; 2]);
                 assert_eq!(plan.slide, expected);
                 for id in [SlideX, SlideY, SlidePercentX, SlidePercentY] {
@@ -670,7 +703,7 @@ mod tests {
                     assert_eq!(flags, 0);
                 }
             }
-            parameter_changed(params, SlideReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, SlideReset.parameter_index(), None).unwrap();
             assert_eq!(ae_value(params, SlideUnit).unwrap(), 1.0);
             assert!(
                 read_params(params)
@@ -694,7 +727,7 @@ mod tests {
             set_float(params, Amount, 42.0);
             set_float(params, Degrees, 42.0);
             assert_eq!(read_params(params).motion.mode, Mode::Wiggle);
-            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), None).unwrap();
             let still = read_params(params);
             assert_eq!(still.motion.mode, Mode::Static);
             assert_eq!(
@@ -704,7 +737,7 @@ mod tests {
             assert_eq!(still.rotation.value.degrees, 42.0);
             let flags = unsafe { params.get(SlideX).unwrap().as_ref().uu.change_flags };
             assert_eq!(flags, 0);
-            parameter_changed(params, SlideReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, SlideReset.parameter_index(), None).unwrap();
             let after = read_params(params);
             assert_eq!(after.slide.value.distance, SlideDistance::Pixels([0.0; 2]));
             assert_eq!(after.rotation.value.degrees, 42.0);
@@ -723,7 +756,7 @@ mod tests {
             set_float(params, ShutterPhase, 40.0);
             set_slider(params, ShutterSamples, 16);
 
-            parameter_changed(params, MotionBlurReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, MotionBlurReset.parameter_index(), None).unwrap();
             let shutter = [ShutterAngle, ShutterPhase, ShutterSamples];
             assert_eq!(
                 shutter.map(|id| ae_value(params, id).unwrap()),
@@ -754,7 +787,7 @@ mod tests {
                     .prepare(0.0, BOUNDS, [1.0; 2])
                     .identity()
             );
-            parameter_changed(params, RgbReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, RgbReset.parameter_index(), None).unwrap();
             let after = read_params(params);
             assert!(!after.follows_slide());
             assert!(after.prepare(0.0, BOUNDS, [1.0; 2]).identity());
@@ -857,7 +890,7 @@ mod tests {
             assert_eq!(ae_value(params, Octaves).unwrap(), 4.0);
             assert_eq!(ae_value(params, LegacyOctaves).unwrap(), 4.0);
 
-            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), None).unwrap();
             set_menu(params, Mode, 1);
             assert_eq!(ae_value(params, Octaves).unwrap(), 2.0);
             assert_eq!(ae_value(params, LegacyOctaves).unwrap(), 4.0);
@@ -888,7 +921,7 @@ mod tests {
     #[test]
     fn typed_values_beyond_the_slider_range_affect_the_render() {
         with_params(|params| {
-            parameter_changed(params, TimeReset.parameter_index(), 0.0).unwrap();
+            parameter_changed(params, TimeReset.parameter_index(), None).unwrap();
             set_float(params, SlideX, 4100.0);
             let after = read_params(params);
             let read = |x, _| [x as f32, 0.0, 0.0, 1.0];

@@ -21,6 +21,9 @@ pub struct Options {
     repeat: u32,
     #[arg(long)]
     report: Option<PathBuf>,
+    /// wgpu の投入・待機・出力コピーと、対応 GPU の描画時間を記録する
+    #[arg(long)]
+    wgpu_timings: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -56,8 +59,11 @@ pub fn run(frame: &FrameArgs, options: Options) -> Result<()> {
     let mut cuda = matches!(backend, Backend::Cuda | Backend::Both | Backend::All)
         .then(Cuda::new)
         .transpose()?;
-    let wgpu =
-        matches!(backend, Backend::Wgpu | Backend::CpuWgpu | Backend::All).then(Wgpu::default);
+    let wgpu_requested = matches!(backend, Backend::Wgpu | Backend::CpuWgpu | Backend::All);
+    if options.wgpu_timings && !wgpu_requested {
+        return Err("--wgpu-timings には wgpu を含むバックエンドが必要です".into());
+    }
+    let wgpu = wgpu_requested.then(|| Wgpu::new(options.wgpu_timings));
     let started = Instant::now();
     let source = frame.input(format)?;
     let input_us = elapsed_us(started);
@@ -419,13 +425,52 @@ fn nvidia_driver_version() -> Option<String> {
 pub struct Wgpu {
     #[cfg(any(windows, target_os = "macos"))]
     renderer: kinejolt_wgpu::Renderer,
+    #[cfg(any(windows, target_os = "macos"))]
+    timings: bool,
 }
 
 impl Wgpu {
+    fn new(timings: bool) -> Self {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            Self {
+                renderer: if timings {
+                    kinejolt_wgpu::Renderer::with_gpu_timestamps()
+                } else {
+                    kinejolt_wgpu::Renderer::default()
+                },
+                timings,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = timings;
+            Self::default()
+        }
+    }
+
     pub fn render(&self, source: &Frame, target: &mut Frame, plan: &RenderPlan) -> Result<Value> {
         #[cfg(any(windows, target_os = "macos"))]
         {
             let started = Instant::now();
+            if self.timings {
+                let timings = self
+                    .renderer
+                    .render_timed(
+                        source.layout,
+                        &source.bytes,
+                        target.layout,
+                        &mut target.bytes,
+                        plan,
+                    )
+                    .map_err(|error| format!("wgpu: {error}"))?;
+                return Ok(json!({
+                    "total_us": elapsed_us(started), "submit_us": timings.submit_us,
+                    "wait_us": timings.wait_us, "copy_out_us": timings.copy_out_us,
+                    "gpu_draw_us": timings.gpu_draw_us,
+                }));
+            }
+
             self.renderer
                 .render(
                     source.layout,

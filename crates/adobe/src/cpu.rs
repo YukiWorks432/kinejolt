@@ -1,4 +1,4 @@
-use crate::{ae, controls};
+use crate::{MotionContext, ae, controls};
 use kinejolt_core::cpu::{self, Format, Layout, RenderError};
 use kinejolt_core::{Rect, RenderPlan, Settings, SlideSample};
 
@@ -6,7 +6,7 @@ pub(crate) fn classic(
     input: ae::InData,
     source: &ae::Layer,
     output: &mut ae::Layer,
-    settings: Settings,
+    motion: MotionContext,
     params: &ae::Parameters<controls::Id>,
     renderer: &kinejolt_wgpu::Renderer,
 ) -> Result<(), ae::Error> {
@@ -17,14 +17,14 @@ pub(crate) fn classic(
     } else {
         [input.width() as f32, input.height() as f32]
     };
-    let plan = sampled_frame(input, settings, params)?.prepare(bounds, source_size, preview);
+    let plan = sampled_frame(input, motion, params)?.prepare(bounds, source_size, preview);
     render(input, source, output, &plan, renderer)
 }
 
 pub(crate) fn pre_render(
     input: ae::InData,
     extra: &mut ae::PreRenderExtra,
-    settings: Settings,
+    motion: MotionContext,
     params: &ae::Parameters<controls::Id>,
 ) -> Result<(), ae::Error> {
     let preview = preview(input);
@@ -37,8 +37,13 @@ pub(crate) fn pre_render(
     };
     let requested = extra.output_request();
     let mut request = requested;
-    let sampled = sampled_frame(input, settings, params)?;
+    let sampled = sampled_frame(input, motion, params)?;
     let mut plan = sampled.prepare(frame, source_size, preview);
+    if !input.is_premiere() {
+        extra
+            .callbacks()
+            .guid_mix_in_ptr(&motion.cache_key(sampled.settings.motion.seed))?;
+    }
     let identity = plan.identity();
     if !identity {
         // 反復や逆変換で、出力の部分矩形から離れた入力画素が必要になる。
@@ -142,16 +147,19 @@ fn sdk_rect(rect: Rect) -> ae::Rect {
     }
 }
 
-pub(crate) fn seconds(input: ae::InData) -> f64 {
+#[cfg(feature = "benchmark")]
+fn seconds(input: ae::InData) -> f64 {
     f64::from(input.current_time()) / f64::from(input.time_scale().max(1))
 }
 
 fn sampled_frame(
     input: ae::InData,
-    settings: Settings,
+    motion: MotionContext,
     params: &ae::Parameters<controls::Id>,
 ) -> Result<controls::SampledFrame, ae::Error> {
-    let seconds = seconds(input);
+    let seconds = motion.seconds;
+    let settings =
+        controls::read(|id| controls::ae_value(params, id).map(|value| motion.value(id, value)))?;
     let scale = input.time_scale().max(1);
     let step = input.time_step();
     // 位相の最大 1 フレームと、角度の最大 2 フレームを加えても
@@ -171,12 +179,13 @@ fn sampled_frame(
         |offset| {
             let ticks = i32::try_from(center + offset.round() as i64)
                 .map_err(|_| ae::Error::BadCallbackParameter)?;
-            controls::read_transform_sample(seconds + offset / f64::from(scale), |id| {
+            controls::read_transform_sample(motion.sample_time(offset / f64::from(scale)), |id| {
                 controls::ae_value_at(params, id, ticks, step, scale)
+                    .map(|value| motion.value(id, value))
             })
         },
     )?;
-    let follow = follow_samples(input, &settings, params);
+    let follow = follow_samples(input, motion, &settings, params);
     Ok(controls::SampledFrame {
         settings,
         seconds,
@@ -187,6 +196,7 @@ fn sampled_frame(
 
 fn follow_samples(
     input: ae::InData,
+    motion: MotionContext,
     settings: &Settings,
     params: &ae::Parameters<controls::Id>,
 ) -> Option<[SlideSample; 2]> {
@@ -208,12 +218,13 @@ fn follow_samples(
     let step = input.time_step() * factor as i32;
     Some(
         controls::follow_sample_ticks(center, u64::from(scale)).map(|ticks| {
-            let time = ticks as f64 / f64::from(scale);
+            let time = motion.sample_time((ticks - center) as f64 / f64::from(scale));
             i32::try_from(ticks)
                 .ok()
                 .and_then(|ticks| {
                     controls::read_slide_sample(time, |id| {
                         controls::ae_value_at(params, id, ticks, step, scale)
+                            .map(|value| motion.value(id, value))
                     })
                     .ok()
                 })
