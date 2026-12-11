@@ -2,11 +2,11 @@ use crate::{ae, locale};
 use Id::*;
 use Show::{Always, Never};
 use kinejolt_core::FOLLOW_SAMPLE_SECONDS;
+use kinejolt_core::parameters::{
+    BPM_UNIT, Kind, SPECS, Show, Spec, checked, preset_value, preset_values, shown,
+};
 pub(crate) use kinejolt_core::parameters::{
     Id, SampledFrame, read, read_slide_sample, read_transform_sample, shutter_samples,
-};
-use kinejolt_core::parameters::{
-    Kind, SPECS, Show, Spec, checked, preset_value, preset_values, shown,
 };
 #[cfg(test)]
 use kinejolt_core::{Mode, Settings, SlideDistance};
@@ -330,17 +330,12 @@ pub(crate) fn parameter_changed(
     } else if params.index(Preset) == Some(parameter_index) {
         let selection = ae_value(params, Preset)? as i32;
         if let Some(values) = preset_values(selection) {
-            for &spec in SPECS.iter().filter(|spec| {
-                !matches!(
-                    spec.id,
-                    Preset
-                        | Amount
-                        | SpeedUnit
-                        | Tempo
-                        | BeatInterval
-                        | BeatOrigin
-                        | SharedEventStart
-                )
+            let preserve_time_origin = ae_value(params, SpeedUnit)? == BPM_UNIT;
+            for &spec in SPECS.iter().filter(|spec| match spec.id {
+                Preset | Amount | SpeedUnit | Tempo | BeatInterval | BeatOrigin
+                | SharedEventStart => false,
+                TimeOrigin => !preserve_time_origin,
+                _ => true,
             }) {
                 let value = preset_value(values, spec);
                 write_value(params, spec, value)?;
@@ -509,6 +504,7 @@ mod tests {
     fn beat_settings_survive_presets_and_reset_with_time_settings() {
         with_params(|params| {
             set_menu(params, SpeedUnit, 2);
+            set_menu(params, TimeOrigin, 2);
             set_float(params, Tempo, 150.0);
             set_menu(params, BeatInterval, 4);
             set_menu(params, SharedEventStart, 2);
@@ -520,6 +516,7 @@ mod tests {
             assert!(visible(params, BeatOrigin));
             assert!(!visible(params, SharedEventStart));
             select_preset(params, 3);
+            assert_eq!(ae_value(params, TimeOrigin).unwrap(), 2.0);
             assert!(visible(params, SharedEventStart));
             assert!(!visible(params, Frequency));
             let motion = read_params(params).motion;
@@ -641,7 +638,9 @@ mod tests {
             set_float(params, Amount, 42.0);
             set_float(params, Ev, 3.0);
             set_float(params, BlurSize, 25.0);
+            set_menu(params, TimeOrigin, 2);
             select_preset(params, 5);
+            assert_eq!(ae_value(params, TimeOrigin).unwrap(), 1.0);
             assert_eq!(ae_value(params, Preset).unwrap(), 1.0);
             assert_eq!(ae_value(params, Amount).unwrap(), 42.0);
             assert_eq!(ae_value(params, Ev).unwrap(), 0.5);

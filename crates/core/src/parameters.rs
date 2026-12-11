@@ -239,7 +239,7 @@ impl Spec {
     }
 }
 
-const BPM_UNIT: f64 = 2.0;
+pub const BPM_UNIT: f64 = 2.0;
 const BEAT_INTERVALS: [(u8, u8); 10] = [
     (1, 8),
     (1, 4),
