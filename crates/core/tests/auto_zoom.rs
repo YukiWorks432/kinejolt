@@ -69,6 +69,42 @@ fn slide_zoom_covers_only_the_missing_area_and_keeps_travel() {
 }
 
 #[test]
+fn full_zoom_covers_an_edge_rounded_out_of_bounds() {
+    let bounds = Rect { right: 2048, ..HD };
+    let mut settings = still();
+    settings.auto_zoom = 1.0;
+    assert!(settings.prepare(0.0, bounds, [1.0; 2]).identity());
+
+    settings.slide.value.distance = SlideDistance::Pixels([-307.1, 0.0]);
+    settings.scale.value.grow = 0.2;
+    settings.scale.value.center = [0.25, 0.5];
+    let plan = settings.prepare(0.0, bounds, [1.0; 2]);
+    for (x, y) in corners(bounds) {
+        assert_eq!(plan.pixel(x, y, coordinates)[3], 1.0, "({x}, {y})");
+    }
+}
+
+#[test]
+fn full_zoom_covers_an_edge_with_fused_multiply_add() {
+    let bounds = Rect {
+        right: 1280,
+        bottom: 720,
+        ..HD
+    };
+    let mut settings = still();
+    settings.auto_zoom = 1.0;
+    settings.slide.value.distance = SlideDistance::Pixels([-875.14, 0.0]);
+    settings.scale.value.grow = 0.76;
+    settings.scale.value.center = [0.1, 0.5];
+    let plan = settings.prepare(0.0, bounds, [1.0; 2]);
+    let rightmost_center = 1279.5;
+    // 回転のない右端で GPU が積和を融合する場合の参照先。
+    let sample_x = plan.inverse_rotation[0]
+        .mul_add(rightmost_center - plan.slide[0], plan.transform_offset[0]);
+    assert!(sample_x <= rightmost_center, "{sample_x}");
+}
+
+#[test]
 fn zero_slide_still_covers_rotation_and_shrink_with_offset_centers() {
     let mut settings = still();
     settings.rotation.value.degrees = 27.0;

@@ -48,7 +48,7 @@ pub struct Transform {
 
 impl Transform {
     pub(crate) fn with_auto_zoom(mut self, bounds: Rect, amount: f32) -> Self {
-        if amount == 0.0 || bounds.width() <= 1 || bounds.height() <= 1 {
+        if amount == 0.0 || self.identity() || bounds.width() <= 1 || bounds.height() <= 1 {
             return self;
         }
 
@@ -70,18 +70,22 @@ impl Transform {
         let extent_y =
             ((oy - cy) - sin_y * dx + cos * dy).abs() + sin_y.abs() * hx + cos.abs() * hy;
         let required = (extent_x / hx).max(extent_y / hy);
-        if required <= 1.0 {
+        if required <= 1.0 && amount != 1.0 {
             return self;
         }
 
-        let mut zoom = 1.0 + f64::from(amount) * (required - 1.0);
+        let mut zoom = 1.0 + f64::from(amount) * (required - 1.0).max(0.0);
         if amount == 1.0 {
             // 元画像の原点が離れている場合も、f32 の丸め幅は座標の大きさに比例する。
             let [x, y] = [dx.abs() + hx, dy.abs() + hy];
             let margin_x = cx.abs() + ((ox - cx).abs() + cos.abs() * x + sin_x.abs() * y) / zoom;
             let margin_y = cy.abs() + ((oy - cy).abs() + sin_y.abs() * x + cos.abs() * y) / zoom;
-            let margin = 8.0 * f64::from(f32::EPSILON) * (margin_x / hx).max(margin_y / hy);
-            zoom /= 1.0 - margin.min(0.5);
+            let margin =
+                (8.0 * f64::from(f32::EPSILON) * (margin_x / hx).max(margin_y / hy)).min(0.5);
+            if required <= 1.0 && (required <= 1.0 - margin || self.covers(bounds)) {
+                return self;
+            }
+            zoom /= 1.0 - margin;
         }
         // 逆変換後の座標を元画像の中心へ寄せる。スライド量は元のまま使う。
         self.inverse_rotation = self
@@ -92,6 +96,41 @@ impl Transform {
             (cy + (oy - cy) / zoom) as f32,
         ];
         self
+    }
+
+    fn identity(self) -> bool {
+        self.slide == [0.0; 2]
+            && self.inverse_rotation == [1.0, 0.0, 0.0]
+            && self.transform_offset == [0.0; 2]
+    }
+
+    fn covers(self, bounds: Rect) -> bool {
+        let right = bounds.right - 1;
+        let bottom = bounds.bottom - 1;
+        let horizontal = (bounds.left as f32 + 0.5)..=(right as f32 + 0.5);
+        let vertical = (bounds.top as f32 + 0.5)..=(bottom as f32 + 0.5);
+        let [cos, sin_x, sin_y] = self.inverse_rotation;
+        [
+            (bounds.left, bounds.top),
+            (right, bounds.top),
+            (bounds.left, bottom),
+            (right, bottom),
+        ]
+        .into_iter()
+        .all(|(x, y)| {
+            let dx = x as f32 + 0.5 - self.slide[0];
+            let dy = y as f32 + 0.5 - self.slide[1];
+            let within = |offset: f32, a: f32, b: f32, limits: &std::ops::RangeInclusive<f32>| {
+                // GPU で積和の片方または両方が融合しても、端の画素中心を越えないか確認する。
+                [offset + a * dx, a.mul_add(dx, offset)]
+                    .into_iter()
+                    .all(|first| {
+                        limits.contains(&(first + b * dy)) && limits.contains(&b.mul_add(dy, first))
+                    })
+            };
+            within(self.transform_offset[0], cos, sin_x, &horizontal)
+                && within(self.transform_offset[1], -sin_y, cos, &vertical)
+        })
     }
 
     fn input_point(self, x: i32, y: i32) -> [f32; 2] {
@@ -182,9 +221,7 @@ pub struct FramePlan {
 
 impl FramePlan {
     pub fn identity(self) -> bool {
-        self.slide == [0.0; 2]
-            && self.inverse_rotation == [1.0, 0.0, 0.0]
-            && self.transform_offset == [0.0; 2]
+        self.transform().identity()
             && !self.separated()
             && self.blur == [0.0; 4]
             && !self.has_seam_blur()
