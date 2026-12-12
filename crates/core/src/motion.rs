@@ -205,6 +205,8 @@ pub struct Exposure {
 pub struct Settings {
     pub motion: Motion,
     pub slide: Operator<Slide>,
+    /// 不足する拡大のうち、適用する割合。1.0 で全画面を覆う。
+    pub auto_zoom: f32,
     pub rotation: Operator<Rotation>,
     pub scale: Operator<Scale>,
     pub rgb: Operator<SpatialRgb>,
@@ -224,6 +226,7 @@ impl Default for Settings {
                 direction: 0.0,
                 spread: 0.0,
             }),
+            auto_zoom: 0.0,
             rotation: Operator::new(Rotation {
                 degrees: 0.0,
                 center: [0.5; 2],
@@ -285,6 +288,8 @@ pub struct TransformSample {
     pub seconds: f64,
     pub motion: Motion,
     pub slide: Operator<Slide>,
+    /// 不足する拡大のうち、適用する割合。1.0 で全画面を覆う。
+    pub auto_zoom: f32,
     pub rotation: Operator<Rotation>,
     pub scale: Operator<Scale>,
 }
@@ -342,6 +347,7 @@ impl TransformSample {
                 (sin_y * rx + (1.0 - rot_cos) * ry) * inverse_zoom + (1.0 - inverse_zoom) * sy,
             ],
         }
+        .with_auto_zoom(bounds, self.auto_zoom)
     }
 }
 
@@ -432,6 +438,7 @@ impl Settings {
             seconds,
             motion,
             slide: self.slide,
+            auto_zoom: self.auto_zoom,
             rotation: self.rotation,
             scale: self.scale,
         }

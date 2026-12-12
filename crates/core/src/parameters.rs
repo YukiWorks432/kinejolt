@@ -110,6 +110,7 @@ pub enum Id {
     RandomizeByIndex = 1107,
     SpeedUnit = 1112,
     Tempo = 1113,
+    AutoZoom = 1114,
     BeatInterval = 1108,
     BeatOrigin = 1109,
     SetBeatOrigin = 1110,
@@ -539,6 +540,13 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Number(0.0, 180.0, 0.0, 1),
         show: Animated,
     },
+    Spec {
+        id: AutoZoom,
+        en: "Auto Zoom",
+        ja: "自動ズーム",
+        kind: Kind::Percent(0.0, 100.0, 0.0, 1),
+        show: Always,
+    },
     Spec::reset(SlideReset),
     Spec::end(SlideEnd),
     Spec::topic(RotationTopic, "Rotation", "回転"),
@@ -942,6 +950,7 @@ pub fn read<E>(v: impl Fn(Id) -> Result<f64, E>) -> Result<Settings, E> {
     Ok(Settings {
         motion: motion(&v, amount)?,
         slide: slide(&v)?,
+        auto_zoom: percent(AutoZoom)?,
         rotation: rotation(&v)?,
         scale: scale(&v)?,
         rgb: operator(&v, [RgbAmount, RgbRate, RgbSeed], rgb)?,
@@ -1026,6 +1035,7 @@ pub fn read_transform_sample<E>(
         seconds,
         motion: motion(&v, v(Amount)? as f32 / 100.0)?,
         slide: slide(&v)?,
+        auto_zoom: v(AutoZoom)? as f32 / 100.0,
         rotation: rotation(&v)?,
         scale: scale(&v)?,
     })
