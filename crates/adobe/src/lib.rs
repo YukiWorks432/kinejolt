@@ -126,7 +126,12 @@ impl AdobePluginGlobal for Plugin {
             #[cfg(all(windows, feature = "cuda"))]
             ae::Command::SmartRenderGpu { extra } => ae_cuda::render(input, &extra)?,
             ae::Command::UserChangedParam { param_index } => {
-                controls::parameter_changed(params, param_index)?;
+                let beat_origin = if params.index(Id::SetBeatOrigin) == Some(param_index) {
+                    Some(MotionContext::read(input, params, self.id.get().copied())?.seconds)
+                } else {
+                    None
+                };
+                controls::parameter_changed(params, param_index, beat_origin)?;
                 if controls::may_change_visibility(param_index) {
                     controls::visibility(params, input, self.id.get().copied())?;
                 }

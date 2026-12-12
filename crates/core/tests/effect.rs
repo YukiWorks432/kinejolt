@@ -790,3 +790,60 @@ fn distant_seam_blur_preserves_the_pixel_distance_to_the_boundary() {
     let read = |x, _| [x as f32, 0.0, 0.0, 1.0];
     assert_eq!(plan.pixel(0, 0, read)[0], 3_958.0);
 }
+
+#[test]
+fn on_beat_keeps_random_amplitudes_and_only_aligns_shared_events() {
+    use kinejolt_core::{BeatTiming, Mode, Settings};
+    let mut settings = Settings::default();
+    settings.motion.mode = Mode::Hold;
+    settings.motion.frequency = 4.0;
+    settings.motion.duration = 0.2;
+    settings.motion.randomness = 1.0;
+    settings.motion.sync = 1.0;
+    settings.motion.beat = Some(BeatTiming {
+        origin_seconds: 0.125,
+        on_beat: true,
+    });
+
+    let first = settings.time_signals(0.125);
+    let second = settings.time_signals(0.375);
+    assert!(first.iter().all(|value| *value != 0.0));
+    assert!(second.iter().all(|value| *value != 0.0));
+    assert_ne!(first.map(f32::abs), second.map(f32::abs));
+    assert_eq!(settings.time_signals(0.20), [0.0; 2]);
+
+    let mut shifted = settings;
+    shifted.motion.beat.as_mut().unwrap().origin_seconds = -0.125;
+    assert_eq!(shifted.time_signals(-0.125), first);
+    assert_eq!(shifted.time_signals(0.125), second);
+
+    let mut decimal_origin = settings;
+    decimal_origin.motion.frequency = 8.0;
+    decimal_origin.motion.beat.as_mut().unwrap().origin_seconds = 0.1;
+    // 120 BPM の 1/4 拍を、0.1 秒を基準に 2 周期進めた位置。
+    assert_eq!(decimal_origin.time_signals(0.349_999), [0.0; 2]);
+    assert_ne!(decimal_origin.time_signals(0.35), [0.0; 2]);
+
+    let mut delayed = settings;
+    delayed.motion.beat.as_mut().unwrap().on_beat = false;
+    assert_eq!(delayed.time_signals(0.125), [0.0; 2]);
+    delayed.motion.sync = 0.0;
+    settings.motion.sync = 0.0;
+    for seconds in [-0.375, 0.125, 0.135, 0.375, 0.45, 10.3125] {
+        assert_eq!(
+            settings.time_signals(seconds),
+            delayed.time_signals(seconds)
+        );
+    }
+}
+
+#[test]
+fn tempo_and_beat_interval_define_the_cycle_frequency() {
+    use kinejolt_core::frequency_from_bpm;
+
+    assert_eq!(frequency_from_bpm(120.0, 1, 1), 2.0);
+    assert_eq!(frequency_from_bpm(120.0, 2, 1), 1.0);
+    assert_eq!(frequency_from_bpm(120.0, 1, 4), 8.0);
+    assert_eq!(frequency_from_bpm(127.5, 1, 3), 6.375);
+    assert_eq!(frequency_from_bpm(120.0, 2, 3), 3.0);
+}

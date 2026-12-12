@@ -175,7 +175,7 @@ fn timing_samples(settings: Settings, start: f64) -> (f64, impl Iterator<Item = 
         1.0 => 1.0,
         _ => independent_rate.max(1.0),
     };
-    let frequency = f64::from(motion.frequency) * f64::from(rate);
+    let frequency = motion.frequency * f64::from(rate);
     let span = if motion.mode == Mode::Static {
         2.0
     } else {
@@ -283,9 +283,27 @@ fn draw(
         for (x, y) in shape_points(settings.motion) {
             slide.line_to(plot.x(x), plot.y(y, true))?;
         }
-        1.0 / f64::from(settings.motion.frequency)
+        1.0 / settings.motion.frequency
     } else {
         let (span, trace) = timing_samples(settings, now);
+        if let Some(beat) = settings.motion.beat
+            && settings.motion.mode != Mode::Static
+        {
+            let frequency = settings.motion.frequency;
+            let phase = (now - beat.origin_seconds) * frequency;
+            let last = phase + span * frequency;
+            let first = phase.ceil() as i64;
+            let last = last.floor() as i64;
+            if first <= last {
+                let mut guide = supplier.new_path()?;
+                for tick in first..=last {
+                    let x = plot.x(((tick as f64 - phase) / (span * frequency)) as f32);
+                    guide.move_to(x, plot.top)?;
+                    guide.line_to(x, plot.bottom)?;
+                }
+                surface.stroke_path(&supplier.new_pen(&GRID, 1.0)?, &guide)?;
+            }
+        }
         for (step, [a, b]) in trace.enumerate() {
             let x = plot.x(step as f32 / TRACE_STEPS as f32);
             if step == 0 {
