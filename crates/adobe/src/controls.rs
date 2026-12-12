@@ -93,6 +93,7 @@ pub(crate) fn register(
                 | SharedEventStart
                 | TimeOrigin
                 | RandomizeByIndex
+                | AutoZoom
         ) {
             flags |= ae::ParamFlag::USE_VALUE_FOR_OLD_PROJECTS;
         }
@@ -333,7 +334,7 @@ pub(crate) fn parameter_changed(
             let preserve_time_origin = ae_value(params, SpeedUnit)? == BPM_UNIT;
             for &spec in SPECS.iter().filter(|spec| match spec.id {
                 Preset | Amount | SpeedUnit | Tempo | BeatInterval | BeatOrigin
-                | SharedEventStart => false,
+                | SharedEventStart | AutoZoom => false,
                 TimeOrigin => !preserve_time_origin,
                 _ => true,
             }) {
@@ -497,6 +498,20 @@ mod tests {
                     assert_eq!(slide(hertz, seconds), slide(beats, seconds));
                 }
             }
+        });
+    }
+
+    #[test]
+    fn auto_zoom_survives_preset_and_scale_reset_but_resets_with_slide() {
+        with_params(|params| {
+            assert_eq!(read_params(params).auto_zoom, 0.0);
+            set_float(params, AutoZoom, 67.0);
+            select_preset(params, 3);
+            assert_eq!(ae_value(params, AutoZoom).unwrap(), 67.0);
+            parameter_changed(params, ScaleReset.parameter_index(), None).unwrap();
+            assert_eq!(ae_value(params, AutoZoom).unwrap(), 67.0);
+            parameter_changed(params, SlideReset.parameter_index(), None).unwrap();
+            assert_eq!(read_params(params).auto_zoom, 0.0);
         });
     }
 

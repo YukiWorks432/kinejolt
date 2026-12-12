@@ -26,6 +26,7 @@ fn all_formats_match_cpu_with_partial_padded_frames() {
     settings.motion.mode = Mode::Static;
     settings.motion.amount = 1.0;
     settings.rotation.value.degrees = 17.0;
+    settings.auto_zoom = 1.0;
     settings.scale.value.grow = 0.2;
     settings.rgb.value.shift = [-2.0, 0.0, 1.5];
     settings.exposure.value.ev = 0.5;
@@ -47,6 +48,7 @@ fn all_formats_match_cpu_with_partial_padded_frames() {
             seconds: time,
             motion: settings.motion,
             slide: settings.slide,
+            auto_zoom: settings.auto_zoom,
             rotation,
             scale: settings.scale,
         }
