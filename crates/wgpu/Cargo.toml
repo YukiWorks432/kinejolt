@@ -19,4 +19,4 @@ wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 wgpu = { version = "30", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
