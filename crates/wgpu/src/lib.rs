@@ -350,7 +350,10 @@ impl Context {
                     GpuTimer::SIZE as u64,
                 );
             }
-            let submission = self.queue.submit([encoder.finish()]);
+            let submission = self
+                .queue
+                .submit([encoder.finish()])
+                .ok_or("wgpu の描画コマンドを送信できませんでした")?;
             let wait_started = timings
                 .as_deref_mut()
                 .zip(submit_started)
