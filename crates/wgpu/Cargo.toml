@@ -10,7 +10,7 @@ publish.workspace = true
 kinejolt-core = { path = "../core" }
 bytemuck = "1"
 pollster = "1"
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
