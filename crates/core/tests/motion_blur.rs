@@ -23,6 +23,7 @@ fn plan(current: &Settings, samples: &[Settings]) -> RenderPlan {
             seconds: 0.0,
             motion: settings.motion,
             slide: settings.slide,
+            auto_zoom: settings.auto_zoom,
             rotation: settings.rotation,
             scale: settings.scale,
         })
